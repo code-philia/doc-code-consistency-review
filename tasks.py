@@ -2,6 +2,8 @@ import json
 import os
 import time
 import shutil
+import traceback
+
 import redis
 from collections import defaultdict
 from datetime import datetime
@@ -17,11 +19,12 @@ from werkzeug.datastructures import FileStorage
 from app import create_app
 from app.agent import query_review_result, query_review_result_by_feedback, query_codefile_from_abstract, \
     query_related_code, query_related_code_graph_rerank, query_generated_requirement, query_flow_chart, \
-    query_related_requirement
+    query_related_requirement, query_related_code_by_feedback, query_related_requirement_by_feedback
 from app.db import (
     get_db_celery,
     append_missing_doc_blocks,
     append_missing_code_blocks,
+    resolve_project_id
 )
 from app.rag_chroma import rag_engine
 from app.utils import get_all_files_with_relative_paths, include_related_blocks, replace_text_in_docx, \
@@ -37,9 +40,19 @@ from app.views import (
     filter_non_abstract_files,
     _get_doc_blocks_for_matching,
     _match_doc_ranges_from_related_reqs,
-    _get_or_build_code_blocks_for_file, SECRET_LEVEL_MAP, do_upload_files_logic,
+    _get_or_build_code_blocks_for_file, SECRET_LEVEL_MAP, do_upload_files_logic, _dedupe_alignment_ranges,
+    _trim_seed_related_code_items, _match_related_items_to_code_blocks,
+    _expand_code_blocks_with_call_graph_for_alignment,
 )
-
+from app.func_utils import (
+    get_alignments_by_project,
+    group_by_doc_filename,
+    render_doc,
+    extract_names_by_language,
+    get_elements_until_same,
+    check_node_level,
+)
+from pathlib import Path
 from celery import group
 
 # db15 专门用来存储group任务状态 存储计数
@@ -85,6 +98,7 @@ def set_redis_count_for_parent(parent_id, total):
 
 def set_redis_count_for_child_name(parent_id, item):
     r15.set(f'parent:{parent_id}:name', item.get('name', 'None'))
+    r15.expire(f'parent:{parent_id}:name', 7200)
 
 def set_redis_count_for_child(parent_id):
     r15.incr(f'parent:{parent_id}:done')
@@ -92,7 +106,7 @@ def set_redis_count_for_child(parent_id):
 
 def set_redis_count_for_child_error(parent_id):
     r15.set(f'parent:{parent_id}:error', 1)
-
+    r15.expire(f'parent:{parent_id}:error', 7200)
 
 def _normalize_kb_type_for_use(raw_type):
     kb_type = (raw_type or "other").strip()
@@ -196,7 +210,7 @@ def _match_related_items_to_blocks(related_items, all_code_blocks):
     return _dedupe_code_blocks(matched)
 
 
-def _expand_code_blocks_with_call_graph(project_path, project_id, seed_blocks):
+def _expand_code_blocks_with_call_graph(project_path, project_id, seed_blocks, max_depth):
     if not project_path or not seed_blocks:
         return []
 
@@ -224,7 +238,7 @@ def _expand_code_blocks_with_call_graph(project_path, project_id, seed_blocks):
             graph = query_function_graph(
                 project_path,
                 function_id,
-                max_depth=CALL_GRAPH_ALIGN_DEPTH,
+                max_depth=max_depth,
                 direction="both",
             )
             for code_range in graph.get('code_ranges') or []:
@@ -570,7 +584,8 @@ def review_alignment_single_task(self, project_path, project_id, user_id, prompt
 
 
 @celery.task(bind=True)
-def review_alignment_task(self, project_path, project_id, user_id, files, model_type, prompt_type=None, reviewed_count=None):
+def review_alignment_task(self, project_path, project_id, user_id, files, model_type, prompt_type=None,
+                          reviewed_count=None):
     try:
         result = []
         if isinstance(files, dict):
@@ -594,7 +609,8 @@ def review_alignment_task(self, project_path, project_id, user_id, files, model_
         set_redis_count_for_parent(parent_id, total)
 
         for i, item in enumerate(result, reviewed_count):
-            sig = review_alignment_single_task.si(project_path, project_id, user_id, prompt_type, item, parent_id, model_type)
+            sig = review_alignment_single_task.si(project_path, project_id, user_id, prompt_type, item, parent_id,
+                                                  model_type)
             task_list.append(sig)
 
         group(*task_list).apply_async()
@@ -610,152 +626,6 @@ def review_alignment_task(self, project_path, project_id, user_id, files, model_
         state="SUCCESS",
         meta={}
     )
-
-
-# @celery.task
-# def review_alignment_addprompt_task(project_path, alignment, project_id, user_id, doc_file=None, user_prompt=None):
-#     # 获取选定的 knowledge base
-#     selected_rule_kbs = []
-#     selected_issue_kbs = []
-#     try:
-#         metadata_file = os.path.join(project_path, 'metadata.json')
-#         if os.path.exists(metadata_file):
-#             with open(metadata_file, 'r', encoding='utf-8') as f:
-#                 metadata = json.load(f)
-#                 selected_kbs = metadata.get('selected_kbs', [])
-#                 selected_rule_kbs = [kb['name'] for kb in selected_kbs if _normalize_kb_type_for_use(kb.get('type')) == 'rule']
-#                 selected_issue_kbs = [kb['name'] for kb in selected_kbs if _normalize_kb_type_for_use(kb.get('type')) == 'issue']
-#     except Exception as e:
-#         logger.error(str(e), exc_info=True)
-#
-#     # 检索上下文
-#     retrieved_rules = []
-#     retrieved_issues = []
-#
-#     doc_ranges = alignment.get('docRanges', [])
-#     code_ranges = alignment.get('codeRanges', [])
-#     reviewThoughts = alignment.get('reviewThoughts', [])
-#
-#     # 构造查询文本
-#     query_text = ""
-#     if doc_ranges:
-#         query_text += doc_ranges[0].get('content', '') + "\n"
-#     if code_ranges:
-#         query_text += code_ranges[0].get('content', '')
-#
-#     # 检索规则
-#     for kb_name in selected_rule_kbs:
-#         collection = rag_engine.get_collection('rule', kb_name)
-#         if collection:
-#             results = collection.query(query_texts=[query_text], n_results=3)
-#             if results and results['documents']:
-#                 for doc in results['documents'][0]:
-#                     retrieved_rules.append(doc)
-#
-#     # 检索问题单
-#     for kb_name in selected_issue_kbs:
-#         collection = rag_engine.get_collection('issue', kb_name)
-#         if collection:
-#             results = collection.query(query_texts=[query_text], n_results=3)
-#             if results and results['documents']:
-#                 for doc in results['documents'][0]:
-#                     retrieved_issues.append(doc)
-#
-#     # 1. 调用 agent 获取审查结果
-#     review_process, issue = query_review_result_by_feedback(
-#         doc_ranges,
-#         code_ranges,
-#         reviewThoughts,
-#         user_prompt,
-#         rules=retrieved_rules,
-#         issues=retrieved_issues,
-#         user_id=user_id,
-#         project_path=project_path
-#     )
-#
-#     # 2. 更新对齐关系
-#     alignment['isReviewed'] = True
-#     alignment['reviewThoughts'] = review_process
-#
-#     if isinstance(issue, list):
-#         issues_list = [x for x in issue if isinstance(x, dict)]
-#     elif isinstance(issue, dict):
-#         issues_list = [issue]
-#     else:
-#         issues_list = []
-#
-#     # 需求反生成
-#     generated_requirement, mermaid_code = gen_requirement(doc_ranges, code_ranges)
-#
-#     conn = get_db_celery()
-#     cur = conn.cursor()
-#
-#     try:
-#         cur.execute(
-#             'UPDATE alignments SET isReviewed=1, reviewThoughts=%s, GenReq=%s, GenMermaid=%s, updatedAt=CURRENT_TIMESTAMP '
-#             'WHERE id=%s and project_id=%s',
-#             (alignment.get('reviewThoughts') or '', generated_requirement or '', mermaid_code or '', alignment.get('id'), project_id)
-#         )
-#
-#         if issues_list:
-#             cur.execute(f"SELECT displayId FROM issues WHERE displayId LIKE 'ISSUE-%' and project_id={project_id}")
-#             used = set()
-#             for r in cur.fetchall():
-#                 disp = r['displayId']
-#                 if disp and disp.startswith('ISSUE-'):
-#                     try:
-#                         used.add(int(disp.split('-')[1]))
-#                     except Exception as e:
-#                         logger.error(str(e), exc_info=True)
-#
-#             next_number = (max(used) + 1) if used else 1
-#
-#             brief_req = _safe_first_range_field(alignment.get('docRanges', []), 'content')
-#             brief_code = _safe_first_range_field(alignment.get('codeRanges', []), 'content')
-#             related_doc_file = (
-#                 doc_file
-#                 or _safe_first_range_field(alignment.get('docRanges', []), 'filename')
-#                 or _safe_first_range_field(alignment.get('codeRanges', []), 'filename')
-#             )
-#
-#             for one in issues_list:
-#                 display_id = f"ISSUE-{next_number:03d}"
-#                 next_number += 1
-#
-#                 severity = one.get('level') or one.get('severity')
-#                 title = one.get('summary') or one.get('title') or ''
-#                 content = one.get('description') or one.get('content') or ''
-#                 status = one.get('status') or 'unconfirmed'
-#
-#                 cur.execute(
-#                     'INSERT INTO issues(user_id,project_id,displayId,alignmentId,severity,title,content,status,'
-#                     'relatedDocFile,relatedRequirementId,briefRequirement,briefCode,createdAt,updatedAt) '
-#                     'VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)',
-#                     (
-#                         user_id,
-#                         project_id,
-#                         display_id,
-#                         alignment.get('id'),
-#                         severity,
-#                         title,
-#                         content,
-#                         status,
-#                         related_doc_file,
-#                         alignment.get('id'),
-#                         brief_req,
-#                         brief_code
-#                     )
-#                 )
-#
-#         conn.commit()
-#     except Exception as e:
-#         conn.rollback()
-#         logger.error(f"审查失败 user_prompt2: {str(e)}", exc_info=True)
-#         return {"status": "error", "message": f"Failed to save review result: {str(e)}"}
-#     finally:
-#         conn.close()
-#
-#     return {"status": "success", "createdIssues": len(issues_list)}
 
 
 @celery.task(bind=True)
@@ -806,7 +676,8 @@ def align_requirement_to_project_task(self, abstract, params, user_id, model_typ
                     # 代码摘要数量小于阈值时，可以直接调用
                     if file_cnt <= FILE_MAX_LIMIT:
                         # 调用llm
-                        file_name_list = query_codefile_from_abstract(requirement_text, filter_file_abstract, model_type)
+                        file_name_list = query_codefile_from_abstract(requirement_text, filter_file_abstract,
+                                                                      model_type)
                         # print(file_name_list)
 
                     # 可能由于代码摘要过多，影响大模型分析理解而报错
@@ -820,7 +691,8 @@ def align_requirement_to_project_task(self, abstract, params, user_id, model_typ
                             batch_file_abstract[key] = value
                             if file_cnt >= FILE_MAX_LIMIT:
                                 file_cnt = 0
-                                batch_file_name_list = query_codefile_from_abstract(requirement_text, batch_file_abstract, model_type)
+                                batch_file_name_list = query_codefile_from_abstract(requirement_text,
+                                                                                    batch_file_abstract, model_type)
                                 file_name_list += batch_file_name_list
 
                     # 谨防遗漏，将有摘要是乱码的代码文件全部放入候选区
@@ -875,7 +747,15 @@ def align_requirement_to_project_task(self, abstract, params, user_id, model_typ
                         seed_blocks = _match_related_items_to_blocks(seed_related_code, all_code_blocks)
 
                     seed_blocks = _dedupe_code_blocks(seed_blocks)
-                    graph_blocks = _expand_code_blocks_with_call_graph(project_path, project_id, seed_blocks)
+                    # 如果用户关闭扩展直接使用 seed_blocks, 不执行后续扩展操作
+                    if not params.get('expand_call_graph'):
+                        code_ranges.extend(_code_blocks_to_code_ranges(project_path, seed_blocks))
+                        print('不执行扩展')
+                        continue
+
+                    print('执行扩展')
+                    graph_blocks = _expand_code_blocks_with_call_graph(project_path, project_id, seed_blocks,
+                                                                       params.get('call_graph_depth', 1))
                     candidate_blocks = _dedupe_code_blocks(seed_blocks + graph_blocks)
 
                     final_blocks = []
@@ -899,7 +779,6 @@ def align_requirement_to_project_task(self, abstract, params, user_id, model_typ
             if code_ranges:
                 chunk['codeRanges'] = code_ranges
                 add_alignment_data(project_path, chunk, project_id, user_id)
-
         self.update_state(
             state="SUCCESS",
             meta={}
@@ -1167,7 +1046,8 @@ def gen_requirement(doc_ranges, code_ranges, model_type):
         # 调用LLM生成流程图
         try:
             flowchart_code = query_flow_chart(code_content if isinstance(code_content, str) else
-                                              '\n\n'.join([block.get('content', '') for block in code_content]), model_type)
+                                              '\n\n'.join([block.get('content', '') for block in code_content]),
+                                              model_type)
         except Exception as flowchart_error:
             logger.error(f"Error generating flowchart: {str(flowchart_error)}", exc_info=True)
             flowchart_code = ''
@@ -1235,6 +1115,124 @@ def gen_requirement_task(self, alignments, total, generated, model_type):
             message=f"需求反生成失败:{e}"
         )
         logger.error(f"需求反生成失败:{str(e)}", exc_info=True)
+
+
+@celery.task(bind=True)
+def export_result_task(self, template_path, project_id, project_path, export_prompt, docx_path):
+    try:
+        db = get_db_celery()
+        cursor = db.cursor()
+        data = get_alignments_by_project(project_id)
+        result = group_by_doc_filename(data)
+        new_result = []
+        for table_title, table_list in result.items():
+            if table_title == "no_doc":
+                continue
+            table_title_dict = {}
+            table_title_dict["table_title"] = table_title
+            new_result.append(table_title_dict)
+            rows_list = []
+            table_title_dict["rows"] = rows_list
+            for table_conent in table_list:
+                name = table_conent.get('name')
+                file = table_conent.get('code_filename')
+                start_line = table_conent.get('start_line')
+                end_line = table_conent.get('end_line')
+                content = table_conent.get('content')
+                if file:
+                    func_list = get_func_name_for_export_project_results(project_path, project_id, file, start_line,
+                                                                         end_line, content)
+                else:
+                    func_list = []
+                rows_list.append({
+                    "source": name,
+                    "func": ",".join(func_list),
+                })
+
+                cursor.execute("""
+                                        UPDATE export_tasks SET status = 'processing'
+                                        WHERE task_id = %s
+                                    """, (self.request.id,))
+                db.commit()
+        context = {
+            "doc_title": export_prompt,
+            "tables": new_result,
+        }
+
+        render_doc(context, template_path, docx_path)
+        logger.info(f"文档可以被导出：{docx_path}")
+
+        cursor.execute("""
+                    UPDATE export_tasks SET status = 'success', completed_at = NOW()
+                    WHERE task_id = %s
+                """, (self.request.id,))
+        db.commit()
+    except Exception as e:
+        cursor.execute("""
+            UPDATE export_tasks SET status = 'failure', completed_at = NOW(), error_msg = %s
+            WHERE task_id = %s
+        """, (str(e), self.request.id))
+        db.commit()
+        logger.error(f"生成导出结果文件失败:{str(e)}", exc_info=True)
+    finally:
+        db.close()
+
+
+# 结果导出专用 根据详情视图功能获取函数入口信息
+def get_func_name_for_export_project_results(project_path, project_id, file, start_line, end_line, content):
+    max_depth = max(1, min(_safe_int(3), 8))
+
+    resolved_project_id = resolve_project_id(project_path, project_id)
+    function_id = resolve_code_block_to_function(
+        project_path,
+        resolved_project_id,
+        file,
+        start_line,
+        end_line,
+    )
+
+    if not function_id:
+        return []
+
+    preview = query_function_graph(
+        project_path,
+        function_id,
+        max_depth=max_depth,
+        direction="both",
+    )
+    mermaid_code = preview.get('mermaid_code')
+    # # 调用图中的入口函数
+    func_name = preview['center_function'].get('name')
+
+    # 解析后的所有函数
+    parse_func_list = []
+    for item in content:
+        tmp_content = item.get('content')
+        tmp_filename = item.get('filename')
+        language = Path(tmp_filename).suffix
+        parse_func_list.extend(extract_names_by_language(tmp_content, language))
+
+    # 没有关系图
+    if not func_name:
+        func_list = list(dict.fromkeys(parse_func_list))
+        return func_list if func_list else []
+
+    # 解析后的函数为空
+    if not parse_func_list:
+        return [func_name]
+
+    result1 = check_node_level(mermaid_code, func_name, -1)
+    result2 = check_node_level(mermaid_code, func_name, 1)
+    # 如果 func_name 是 parse_func_list 中第一个元素的，且 func_name 是 init_func_list 的最后一个元素  （并列关系）
+    if func_name == parse_func_list[0] and result1:
+        func_list = list(dict.fromkeys(parse_func_list))
+    # 如果 func_name 是 parse_func_list 中第一个元素的，且 func_name 是 init_func_list 的第一个元素 （包含关系）
+    elif func_name == parse_func_list[0] and result2:
+        func_list = [parse_func_list[0]]
+    else:
+        func_list = get_elements_until_same(parse_func_list)
+
+    return func_list
 
 
 @celery.task(bind=True)
@@ -1443,7 +1441,7 @@ redis_client = redis.Redis(host='127.0.0.1', port=6379, db=2, decode_responses=T
 
 
 @celery.task(bind=True)
-def upload_files_task(self, project_path, file_type, parseDocMethod, temp_files):
+def upload_files_task(self, project_path, file_type, parseDocMethod, temp_files, model_type):
     task_id = self.request.id
     handles = []
     # 锁的 key 按项目区分：同项目的任务互相排队，不同项目互不干扰
@@ -1465,7 +1463,7 @@ def upload_files_task(self, project_path, file_type, parseDocMethod, temp_files)
         # blocking_timeout：排队最长等待时间，超时就抛异常放弃
         with redis_client.lock(lock_key, timeout=7200, blocking_timeout=7200):
             # ===== 真正动共享资源（metadata.json、项目目录）的部分才放锁里 =====
-            do_upload_files_logic(project_path, file_type, files, parseDocMethod, task=self)
+            do_upload_files_logic(project_path, file_type, files, parseDocMethod, model_type, task=self)
         # with 结束自动释放锁
 
         _update_snapshot(task_id, state='SUCCESS', title='处理完成', is_running=0)
@@ -1485,3 +1483,456 @@ def upload_files_task(self, project_path, file_type, parseDocMethod, temp_files)
             fh.close()
         if temp_files:
             shutil.rmtree(os.path.dirname(temp_files[0]['temp_path']), ignore_errors=True)
+
+
+@celery.task(bind=True)
+def single_align_req2code(self, data, user_id, model_type):
+    task_id = self.request.id
+    try:
+        doc_ranges = data.get('docRanges', [])
+        abstract = data.get('codeFileAbstract', {})
+        project_path = data.get('projectPath', '')
+        codeRanges_aligned = data.get('codeRanges', [])
+        userPrompt = data.get('userInputPrompt', [])
+        project_id = data.get('project_id')
+        _update_snapshot(task_id, state='RUNNING', title='正在对齐', is_running=1)
+
+        # 获取项目中所有代码文件
+        code_repo_path = os.path.join(project_path, 'code_repo')
+        all_files = get_all_files_with_relative_paths(code_repo_path, 'code')
+
+        # 拼接所有docRanges的content作为requirement_text
+        requirement_text = '\n\n'.join(
+            [doc_range.get('content', '') for doc_range in doc_ranges if doc_range.get('content')])
+        if not requirement_text or not project_path:
+            return {"status": "error", "message": "缺少需求内容或项目路径参数"}
+
+        # 如果有多个代码文件，执行检索代码摘要
+        file_abstract = abstract.get('data', abstract) if isinstance(abstract, dict) else abstract
+        if len(all_files) > 1:
+            # 基于需求，利用大模型检索代码摘要，先定位代码文件
+            # 调用llm
+            file_name_list = query_codefile_from_abstract(requirement_text, file_abstract, model_type)
+
+            # 解析异常，返回空列表时
+            # 过滤掉含有乱码的代码摘要（作为被定位的代码文件防止遗漏），重新调用大模型定位代码文件
+            FILE_MAX_LIMIT = ALIGN_FILE_ABSTRACT_BATCH_LIMIT
+            if not file_name_list:
+                filter_non_file, filter_file_abstract, file_cnt = filter_non_abstract_files(file_abstract)
+
+                # 代码摘要数量小于阈值时，可以直接调用
+                if file_cnt <= FILE_MAX_LIMIT:
+                    # 调用llm
+                    file_name_list = query_codefile_from_abstract(requirement_text, filter_file_abstract, model_type)
+                    # print(file_name_list)
+
+                # 可能由于代码摘要过多，影响大模型分析理解而报错
+                else:
+                    # 对代码摘要分批次处理
+                    file_name_list = []
+                    file_cnt = 0
+                    batch_file_abstract = {}
+                    for key, value in filter_file_abstract.items():
+                        file_cnt += 1
+                        batch_file_abstract[key] = value
+                        if file_cnt >= FILE_MAX_LIMIT:
+                            file_cnt = 0
+                            batch_file_name_list = query_codefile_from_abstract(requirement_text, batch_file_abstract,
+                                                                                model_type)
+                            file_name_list += batch_file_name_list
+
+                # 谨防遗漏，将有摘要是乱码的代码文件全部放入候选区
+                if not file_name_list:
+                    file_name_list += filter_non_file
+                    # print(file_name_list)
+
+        # 如果只有一个代码文件，就不检索代码摘要
+        else:
+            file_name_list = all_files
+
+        code_ranges = []
+        # 遍历经过代码摘要筛选的代码文件
+        for file_name in file_name_list:
+            # 假设 file_name 是一个字典，例如：{"filename": "main.py"}
+            if isinstance(file_name, dict):
+                file_name = file_name.get("filename", file_name.get("file", ""))
+
+            # 确保 file_name 是字符串
+
+            if not isinstance(file_name, (str, bytes, os.PathLike)):
+                continue
+
+            all_code_blocks = _get_or_build_code_blocks_for_file(project_path, file_name, project_id)
+            if not all_code_blocks:
+                continue
+
+            # 调用对齐函数获取种子代码块
+            seed_related_code = query_related_code_by_feedback(
+                requirement_text,
+                all_code_blocks,
+                codeRanges_aligned,
+                userPrompt,
+                model_type,
+                block_limit=50,
+                user_id=user_id,
+                project_path=project_path
+            )
+
+            try:
+                seed_related_code = _trim_seed_related_code_items(seed_related_code)
+                try:
+                    seed_blocks = include_related_blocks(seed_related_code, all_code_blocks)
+                except Exception as exc:
+                    logger.info(f"related_id 扩展失败，使用基础匹配结果: {exc}")
+                    seed_blocks = _match_related_items_to_code_blocks(seed_related_code, all_code_blocks)
+
+                seed_blocks = _dedupe_code_blocks(seed_blocks)
+                # 如果用户关闭扩展直接使用 seed_blocks, 不执行后续扩展操作
+                if not data.get('expand_call_graph'):
+                    code_ranges.extend(_code_blocks_to_code_ranges(project_path, seed_blocks))
+                    print('不执行扩展')
+                    continue
+                print('执行扩展')
+                graph_blocks = _expand_code_blocks_with_call_graph_for_alignment(project_path, project_id, seed_blocks,
+                                                                                 data.get('call_graph_depth', 1))
+                candidate_blocks = _dedupe_code_blocks(seed_blocks + graph_blocks)
+
+                final_blocks = []
+                if graph_blocks:
+                    reranked_code = query_related_code_graph_rerank(
+                        requirement_text,
+                        seed_blocks,
+                        candidate_blocks,
+                        model_type
+                    )
+                    final_blocks = _match_related_items_to_code_blocks(reranked_code, candidate_blocks)
+
+                if not final_blocks:
+                    final_blocks = seed_blocks
+
+                code_ranges.extend(_code_blocks_to_code_ranges(project_path, final_blocks))
+
+            except Exception as e:
+                logger.error(f"add related_code failed: {e}", exc_info=True)
+
+        new_alignment = data.get('new_alignment')
+        new_alignment['codeRanges'] = code_ranges
+        add_alignment_data(project_path, new_alignment, project_id, user_id)
+        _update_snapshot(task_id, state='SUCCESS', title='对齐完成', is_running=0)
+        return {'message': '对齐完成'}
+
+    except Exception as e:
+        traceback.print_exc()
+        _update_snapshot(task_id, state='FAILURE', title='对齐失败', is_running=0)
+
+        return {
+            "status": "error",
+            "message": f"对齐过程中出错: {str(e)}"
+        }
+
+
+@celery.task(bind=True)
+def single_align_code2req(self, data, user_id, model_type):
+    task_id = self.request.id
+    try:
+
+        code_ranges = data.get('codeRanges', [])
+        project_path = data.get('projectPath', '')
+        userPrompt = data.get('userInputPrompt', [])
+        project_id = data.get('project_id')
+        reqRanges_aligned = data.get('docRanges', [])
+        _update_snapshot(task_id, state='RUNNING', title='正在对齐', is_running=1)
+        # 获取选定的 align 类型知识库
+        selected_align_kbs = []
+        try:
+            metadata_file = os.path.join(project_path, 'metadata.json')
+            if os.path.exists(metadata_file):
+                with open(metadata_file, 'r', encoding='utf-8') as f:
+                    metadata = json.load(f)
+                    selected_kbs = metadata.get('selected_kbs', [])
+                    selected_align_kbs = [kb['name'] for kb in selected_kbs if
+                                          kb.get('type') in ('align', 'history_align')]
+        except Exception as e:
+            print(e)
+
+        all_doc_blocks, all_original_doc_blocks, blocks_by_file = _get_doc_blocks_for_matching(project_path, project_id)
+        if not all_doc_blocks:
+            _update_snapshot(task_id, state='FAILURE', title='对齐失败', is_running=0)
+            return {"status": "success", "docRanges": []}
+
+        # 如果没有选择任何 align 知识库，使用原来的 LLM 逻辑
+        if not selected_align_kbs:
+            code_content = '\n\n'.join(
+                [code_range.get('content', '') for code_range in code_ranges if code_range.get('content')])
+
+            # 调用LLM
+            related_reqs = query_related_requirement_by_feedback(
+                code_content,
+                reqRanges_aligned,
+                all_doc_blocks,
+                userPrompt,
+                model_type,
+                block_limit=50,
+                project_path=project_path
+            )
+
+            doc_ranges = _match_doc_ranges_from_related_reqs(related_reqs, blocks_by_file)
+            new_alignment = data.get('new_alignment')
+            new_alignment['docRanges'] = doc_ranges
+            add_alignment_data(project_path, new_alignment, project_id, user_id)
+            _update_snapshot(task_id, state='SUCCESS', title='对齐成功', is_running=0)
+
+            return {
+                "status": "success"
+            }
+
+        # 如果选择了 align 知识库，使用 RAG 进行检索
+        try:
+            rag_engine.initialize()  # 确保初始化
+        except Exception as e:
+            print(f"[Align] RAG initialize failed: {e}")
+
+        code_content = '\n\n'.join(
+            [code_range.get('content', '') for code_range in code_ranges if code_range.get('content')])
+
+        all_retrieved_items = []
+        for kb_name in selected_align_kbs:
+            # 检索 'align' 类型的知识库
+            # 注意：align 知识库里存储的是历史对齐数据
+            # 这里的检索策略可以是：用代码去搜相关的历史对齐，然后把历史对齐中的文档部分作为推荐
+
+            # 暂时假设 rag_chroma 提供了 query 接口，如果没有需要添加
+            # 这里先模拟直接调用 collection.query
+            collection = rag_engine.get_collection('align', kb_name)
+            if collection:
+                results = collection.query(
+                    query_texts=[code_content],
+                    n_results=5  # Top 5 per KB
+                )
+
+                if results and results['documents']:
+                    for i, doc in enumerate(results['documents'][0]):
+                        meta = results['metadatas'][0][i]
+                        # 历史对齐数据通常包含 code_text 和 doc_text (query_text)
+                        # 我们需要提取其中的 doc 部分
+                        # 在 build_from_json 中，document 是 doc_text, meta 中有 code_text
+                        # 但我们现在是用 code 去搜 doc，所以 doc 正好是 document
+                        all_retrieved_items.append({
+                            'content': doc,
+                            'score': results['distances'][0][i] if results['distances'] else 0,
+                            'meta': meta
+                        })
+
+        # 对所有结果排序
+        all_retrieved_items.sort(key=lambda x: x['score'])  # distance 越小越好
+        top_items = all_retrieved_items[:5]
+
+        # 构造返回结果
+        # 注意：这里返回的是参考的历史对齐文档内容，而不是当前项目中的具体需求块
+        # 前端可能需要展示这些参考内容供用户选择，或者作为提示
+        # 但目前的接口契约是返回 docRanges (当前项目的需求块)
+        # 这是一个逻辑断层：历史对齐是"参考"，而不是"直接结果"
+        # 如果要用历史对齐来辅助定位当前项目的需求，需要两步：
+        # 1. 检索历史对齐 -> 得到相关的历史需求描述
+        # 2. 用历史需求描述去匹配当前项目的需求块 (类似 query_related_requirement)
+
+        history_doc_contents = [item['content'] for item in top_items]
+        combined_history_content = "\n".join(history_doc_contents)
+
+        # 使用历史需求内容 + 代码内容 共同作为 Query 去查询当前项目需求
+        enhanced_query = f"Code:\n{code_content}\n\nRelated History Requirements:\n{combined_history_content}"
+
+        # 调用LLM (使用增强后的 Query)
+        related_reqs = query_related_requirement(
+            enhanced_query,
+            all_doc_blocks,
+            model_type,
+            block_limit=50,
+            icl_examples=top_items,
+            project_path=project_path
+        )
+
+        doc_ranges = _match_doc_ranges_from_related_reqs(related_reqs, blocks_by_file)
+        new_alignment = data.get('new_alignment')
+        new_alignment['docRanges'] = doc_ranges
+        add_alignment_data(project_path, new_alignment, project_id, user_id)
+
+        _update_snapshot(task_id, state='SUCCESS', title='对齐成功', is_running=0)
+        return {
+            "status": "success"
+        }
+
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        _update_snapshot(task_id, state='FAILURE', title='对齐失败', is_running=0)
+        return {"status": "error", "message": f"对齐过程中出错: {str(e)}"}
+
+
+@celery.task(bind=True)
+def single_review(self, data, user_id, model_type):
+    task_id = self.request.id
+    project_path = data.get('projectPath')
+    doc_file = data.get('docFile')
+    alignment = data.get('alignment')
+    userPrompt = data.get('userInputPrompt', [])
+    project_id = data.get('project_id')
+    prompt_type = data.get('promptType')
+    # 获取选定的 knowledge base
+    selected_rule_kbs = []
+    selected_issue_kbs = []
+    _update_snapshot(task_id, state='RUNNING', title='正在审查', is_running=1)
+    try:
+        metadata_file = os.path.join(project_path, 'metadata.json')
+        if os.path.exists(metadata_file):
+            with open(metadata_file, 'r', encoding='utf-8') as f:
+                metadata = json.load(f)
+                selected_kbs = metadata.get('selected_kbs', [])
+                selected_rule_kbs = [kb['name'] for kb in selected_kbs if
+                                     _normalize_kb_type_for_use(kb.get('type')) == 'rule']
+                selected_issue_kbs = [kb['name'] for kb in selected_kbs if
+                                      _normalize_kb_type_for_use(kb.get('type')) == 'issue']
+    except Exception as e:
+        logger.error(str(e), exc_info=True)
+
+    # 检索上下文
+    retrieved_rules = []
+    retrieved_issues = []
+
+    doc_ranges = alignment.get('docRanges', [])
+    code_ranges = alignment.get('codeRanges', [])
+    reviewThoughts = alignment.get('reviewThoughts', [])
+
+    # 构造查询文本
+    query_text = ""
+    if doc_ranges:
+        query_text += doc_ranges[0].get('content', '') + "\n"
+    if code_ranges:
+        query_text += code_ranges[0].get('content', '')
+
+    # 检索规则
+    for kb_name in selected_rule_kbs:
+        for item_data in rag_engine.get_all_rule_items('rule', kb_name, limit=None):
+            content = item_data.get('content', '')
+            if content:
+                retrieved_rules.append({
+                    'kb_name': kb_name,
+                    'content': content,
+                    'meta': item_data.get('meta', {})
+                })
+
+    # 检索问题单
+    for kb_name in selected_issue_kbs:
+        collection = rag_engine.get_collection('issue', kb_name)
+        if collection:
+            results = collection.query(query_texts=[query_text], n_results=3)
+            if results and results['documents']:
+                for doc in results['documents'][0]:
+                    retrieved_issues.append(doc)
+
+    # 1. 调用 agent 获取审查结果
+    review_process, issue = query_review_result_by_feedback(
+        doc_ranges,
+        code_ranges,
+        reviewThoughts,
+        userPrompt,
+        model_type,
+        rules=retrieved_rules,
+        issues=retrieved_issues,
+        user_id=user_id,
+        project_path=project_path,
+        prompt_type=prompt_type)
+
+    # 2. 更新对齐关系
+    alignment['isReviewed'] = True
+    alignment['reviewThoughts'] = review_process
+
+    if isinstance(issue, list):
+        issues_list = [x for x in issue if isinstance(x, dict)]
+    elif isinstance(issue, dict):
+        issues_list = [issue]
+    else:
+        issues_list = []
+
+    # 需求反生成
+    # generated_requirement, mermaid_code = gen_requirement(doc_ranges, code_ranges)
+    generated_requirement = ""
+    mermaid_code = ""
+
+    conn = get_db_celery()
+    cur = conn.cursor()
+
+    try:
+        cur.execute(
+            'UPDATE alignments SET isReviewed=1, reviewThoughts=%s, GenReq=%s, '
+            'GenMermaid=%s, updatedAt=CURRENT_TIMESTAMP '
+            'WHERE id=%s and project_id=%s',
+            (alignment.get('reviewThoughts') or '', generated_requirement or '', mermaid_code or '',
+             alignment.get('id'), project_id)
+        )
+
+        if issues_list:
+            cur.execute(f"SELECT displayId FROM issues WHERE displayId LIKE 'ISSUE-%' and project_id={project_id}")
+            used = set()
+            for r in cur.fetchall():
+                disp = r['displayId']
+                if disp and disp.startswith('ISSUE-'):
+                    try:
+                        used.add(int(disp.split('-')[1]))
+                    except Exception as e:
+                        logger.error(str(e), exc_info=True)
+
+            next_number = (max(used) + 1) if used else 1
+
+            # brief_req = alignment.get('docRanges', [{}])[0].get('content', '') or ''
+            # brief_code = alignment.get('codeRanges', [{}])[0].get('content', '') or ''
+
+            doc_ranges_safe = alignment.get('docRanges', []) or []
+            code_ranges_safe = alignment.get('codeRanges', []) or []
+            brief_req = doc_ranges_safe[0].get('content', '') if doc_ranges_safe else ''
+            brief_code = code_ranges_safe[0].get('content', '') if code_ranges_safe else ''
+            related_doc_file = (
+                    doc_file
+                    or (doc_ranges_safe[0].get('filename', '') if doc_ranges_safe else '')
+                    or (code_ranges_safe[0].get('filename', '') if code_ranges_safe else '')
+            )
+
+            for one in issues_list:
+                display_id = f"ISSUE-{next_number:03d}"
+                next_number += 1
+
+                severity = one.get('level') or one.get('severity')
+                title = one.get('summary') or one.get('title') or ''
+                content = one.get('description') or one.get('content') or ''
+                status = one.get('status') or 'unconfirmed'
+
+                cur.execute(
+                    'INSERT INTO issues(user_id,project_id,displayId,alignmentId,severity,title,content,status,'
+                    'relatedDocFile,relatedRequirementId,briefRequirement,briefCode,category,createdAt,updatedAt) '
+                    'VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)',
+                    (
+                        user_id,
+                        project_id,
+                        display_id,
+                        alignment.get('id'),
+                        severity,
+                        title,
+                        content,
+                        status,
+                        related_doc_file if related_doc_file else alignment.get('codeRanges').get('filename'),
+                        alignment.get('id'),
+                        brief_req,
+                        brief_code,
+                        alignment.get('align_type') if alignment.get('align_type') else 'codeReview'
+                    )
+                )
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        conn.rollback()
+        logger.error(f"审查失败 user_prompt2: {str(e)}", exc_info=True)
+        _update_snapshot(task_id, state='FAILURE', title='审查失败', is_running=0)
+        return {"status": "error", "message": f"Failed to save review result: {str(e)}"}
+
+    _update_snapshot(task_id, state='SUCCESS', title='审查成功', is_running=0)
+    return {"status": "success", "createdIssues": len(issues_list)}
