@@ -3581,12 +3581,8 @@ const app = createApp({
               page: 1,
               page_size: 1
             };
-            const [docResponse, codeResponse] = await Promise.all([
-              axios.get('/api/get-doc-blocks', { params: commonParams }),
-              axios.get('/api/get-code-blocks', { params: commonParams })
-            ]);
+            const codeResponse = await axios.get('/api/get-code-blocks', { params: commonParams });
             const missingParts = [];
-            if (Number(docResponse.data.total || 0) === 0) missingParts.push('需求分解');
             if (Number(codeResponse.data.total || 0) === 0) missingParts.push('代码分解');
             if (missingParts.length > 0) {
               ElMessage.warning(`请先完成${missingParts.join('和')}，再上传对齐文件`);
@@ -3597,13 +3593,12 @@ const app = createApp({
           }
           try {
             await ElMessageBox.confirm(
-              '上传文件解析成功后，将删除当前项目原有的全部对齐关系及其关联问题单，仅保留本次上传文件中解析出的对齐关系。是否继续？',
-              '替换现有对齐关系',
+              '上传文件仅用于提取对齐关系，不会加入项目文件列表。标记内容将定位到已上传的需求原文；无需提前进行需求分解。仅替换原文范围重叠的关系并清理其问题单，其他数据保留。是否继续？',
+              '增量导入对齐关系',
               {
                 confirmButtonText: '继续上传',
                 cancelButtonText: '取消',
-                type: 'warning',
-                confirmButtonClass: 'el-button--danger'
+                type: 'warning'
               }
             );
           } catch (error) {
@@ -3628,7 +3623,7 @@ const app = createApp({
             }
             const loading = ElLoading.service({
               lock: true,
-              text: '正在解析并匹配对齐关系…',
+              text: '正在提取对齐关系并定位需求原文…',
               background: 'rgba(0, 0, 0, 0.45)'
             });
             try {
@@ -3637,7 +3632,6 @@ const app = createApp({
               formData.append('projectPath', projectPath.value);
               formData.append('project_id', new URLSearchParams(window.location.search).get('project_id') || '');
               formData.append('parseDocMethod', manualParseDocMethod);
-              formData.append('replaceExistingAlignments', 'true');
               const response = await axios.post('/api/manual-alignments/import', formData, {
                 timeout: 120000
               });
@@ -3648,8 +3642,8 @@ const app = createApp({
               const summary = response.data.summary || {};
               const summaryText = [
                 `生成 ${summary.generated_alignments || 0} 条对齐关系`,
-                `替换原有 ${summary.replaced_alignments || 0} 条对齐关系`,
-                `匹配需求块 ${summary.matched_requirement_blocks || 0} 个`,
+                `替换冲突关系 ${summary.replaced_alignments || 0} 条`,
+                `清理冲突问题单 ${summary.deleted_issues || 0} 条`,
                 `新建需求块 ${summary.created_requirement_blocks || 0} 个`,
                 `匹配入口函数 ${summary.matched_code_functions || 0} 个`
               ].join('；');
@@ -3670,7 +3664,7 @@ const app = createApp({
             } catch (error) {
               if (error.response?.data?.code === 'DECOMPOSITION_REQUIRED') {
                 ElMessage.warning({
-                  message: error.response.data.message || '请先完成需求分解和代码分解，再上传对齐文件',
+                  message: error.response.data.message || '请先完成代码分解，再上传对齐文件',
                   duration: 6000,
                   showClose: true
                 });

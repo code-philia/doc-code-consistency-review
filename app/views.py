@@ -1,5 +1,6 @@
 import os
 import threading
+from tempfile import TemporaryDirectory
 
 import redis
 from celery import chain
@@ -105,8 +106,8 @@ from .call_graph import (
 from .manual_alignment import (
     as_code_range,
     as_doc_range,
-    find_best_requirement_block,
-    hide_manual_alignment_markers,
+    find_conflicting_alignment_ids,
+    locate_requirement_excerpt,
     match_code_blocks,
     parse_manual_alignment_docx,
     parse_manual_alignment_text,
@@ -3410,11 +3411,10 @@ def _line_ranges_overlap(a_start, a_end, b_start, b_end):
 @bp.route('/api/manual-alignments/import', methods=['POST'])
 @login_required
 def import_manual_alignments():
-    """解析人工标注 DOCX，并用静态算法匹配现有需求块和代码块后生成对齐关系。"""
+    """按 DOCX 标记直接建立需求块，并匹配入口函数生成对齐关系。"""
     project_path = (request.form.get('projectPath') or '').strip()
     project_id = request.form.get('project_id')
     parse_doc_method = (request.form.get('parseDocMethod') or 'default').strip()
-    replace_existing = (request.form.get('replaceExistingAlignments') or '').strip().lower() == 'true'
     uploaded_file = request.files.get('file')
 
     if not project_path or not os.path.isdir(project_path):
@@ -3425,8 +3425,6 @@ def import_manual_alignments():
         return jsonify({'status': 'error', 'message': '仅支持 .docx 文件'}), 400
     if parse_doc_method not in ('default', 'enhanced'):
         return jsonify({'status': 'error', 'message': '无效的文档解析方式'}), 400
-    if not replace_existing:
-        return jsonify({'status': 'error', 'message': '上传对齐文件前必须确认替换现有对齐关系'}), 400
 
     resolved_project_id = get_project_id_by_path(project_path)
     if not resolved_project_id:
@@ -3434,13 +3432,10 @@ def import_manual_alignments():
     if project_id and _safe_int(project_id, None) != int(resolved_project_id):
         return jsonify({'status': 'error', 'message': '项目路径与项目 ID 不匹配'}), 400
 
-    # 手动对齐文件只负责把外部关系映射到已有的需求块和代码块，
-    # 未完成分解时不能可靠匹配，也不应创建孤立的对齐关系。
-    existing_doc_blocks = get_doc_blocks_by_project(project_path, resolved_project_id)
+    # 需求边界由上传文件中的标记决定，不依赖默认需求分解。
+    # 代码仍需预先解析，以便按入口函数定位实际代码范围。
     existing_code_blocks = get_code_blocks_by_project(project_path, resolved_project_id)
     missing_parts = []
-    if not existing_doc_blocks:
-        missing_parts.append('需求分解')
     if not existing_code_blocks:
         missing_parts.append('代码分解')
     if missing_parts:
@@ -3470,104 +3465,111 @@ def import_manual_alignments():
         metadata_file = os.path.join(project_path, 'metadata.json')
         with open(metadata_file, 'r', encoding='utf-8') as metadata_stream:
             metadata = pyjson.load(metadata_stream)
-        doc_repo_path = metadata.get('doc_repo') or os.path.join(project_path, 'doc_repo')
-        os.makedirs(doc_repo_path, exist_ok=True)
-        source_path = os.path.join(doc_repo_path, source_name)
-        with open(source_path, 'wb') as source_stream:
-            source_stream.write(uploaded_bytes)
+        # 导入文件仅作关系载体：在临时目录转换，不写入项目文档或元数据。
+        with TemporaryDirectory(prefix='manual-alignment-') as temp_dir:
+            temp_doc_repo = os.path.join(temp_dir, 'doc_repo')
+            os.makedirs(temp_doc_repo)
+            source_path = os.path.join(temp_doc_repo, source_name)
+            with open(source_path, 'wb') as source_stream:
+                source_stream.write(uploaded_bytes)
+            convert_docfile_to_markdown(source_path, temp_doc_repo, parse_doc_method)
+            source_prefix = source_name.split('.')[0]
+            converted_path = os.path.join(temp_dir, 'doc_repo_converted', source_prefix, source_prefix + '.md')
+            converted_content = _read_text_file_with_fallback(converted_path)
+            if converted_content is None:
+                raise ValueError('DOCX 转 Markdown 后未生成可读取的文件')
+            converted_content = _regularize_file_content(converted_content, 'doc')
+            parsed_records = parse_manual_alignment_text(converted_content)
 
-        # 复用“添加需求文档”的转换器，保留公式、图片及 Markdown 结构。
-        # docToMd 当前以第一个点之前的内容作为输出目录及 Markdown 文件名。
-        source_prefix = source_name.split('.')[0]
-        converted_path = os.path.join(
-            project_path,
-            'doc_repo_converted',
-            source_prefix,
-            source_prefix + '.md',
-        )
-        previous_converted_mtime = os.stat(converted_path).st_mtime_ns if os.path.exists(converted_path) else None
-        convert_docfile_to_markdown(source_path, doc_repo_path, parse_doc_method)
-        converted_content = _read_text_file_with_fallback(converted_path)
-        if converted_content is None:
-            raise ValueError('DOCX 转 Markdown 后未生成可读取的文件')
-        if previous_converted_mtime is not None and os.stat(converted_path).st_mtime_ns == previous_converted_mtime:
-            raise ValueError('DOCX 转 Markdown 未更新输出文件')
-        converted_content = _regularize_file_content(converted_content, 'doc')
-        parsed_records = parse_manual_alignment_text(converted_content)
-        # 控制标记不应参与 Markdown/KaTeX 渲染；用等长空白替换以保持块偏移不变。
-        visible_content = hide_manual_alignment_markers(converted_content)
-        with open(converted_path, 'w', encoding='utf-8') as converted_stream:
-            converted_stream.write(visible_content)
-
-        metadata['doc_files'] = get_all_files_with_relative_paths(doc_repo_path, type='doc')
-        with open(metadata_file, 'w', encoding='utf-8') as metadata_stream:
-            pyjson.dump(metadata, metadata_stream, indent=4, ensure_ascii=False)
+        # 使用与文件展示相同的读取和规范化逻辑，定位到已上传的原始文档。
+        source_documents = {}
+        for filename in metadata.get('doc_files', []):
+            doc_path = _resolve_project_file_path(project_path, filename, 'doc')
+            raw = _read_text_file_with_fallback(doc_path)
+            if raw is not None:
+                source_documents[filename] = _regularize_file_content(raw, 'doc')
+        location_errors = []
+        for record in parsed_records:
+            matches = locate_requirement_excerpt(record['content'], source_documents)
+            if len(matches) != 1:
+                location_errors.append({
+                    'index': record['index'], 'title': record['title'],
+                    'reason': 'not_found' if not matches else 'ambiguous',
+                    'candidates': [{key: match[key] for key in ('filename', 'start', 'end')} for match in matches],
+                })
+            else:
+                record.update(matches[0])
+        if location_errors:
+            return jsonify({
+                'status': 'error', 'code': 'REQUIREMENT_LOCATION_FAILED',
+                'message': '部分标记需求无法在已上传文档中唯一定位，请补充原文上下文后重试；未导入任何关系',
+                'details': location_errors,
+            }), 409
     except Exception as exc:
-        logger.exception('手动对齐文件转换 Markdown 失败')
-        return jsonify({'status': 'error', 'message': f'DOCX 转 Markdown 失败：{exc}'}), 400
+        logger.exception('解析手动对齐文件或定位原文失败')
+        return jsonify({'status': 'error', 'message': f'解析对齐文件失败：{exc}'}), 400
 
     db = get_db()
     cursor = db.cursor()
     try:
-        doc_blocks = existing_doc_blocks
         code_blocks = existing_code_blocks
         cursor.execute(
-            'SELECT id FROM doc_blocks WHERE project_id=%s FOR UPDATE',
+            'SELECT id, filename, start, end, content FROM doc_blocks WHERE project_id=%s FOR UPDATE',
             (resolved_project_id,)
         )
-        next_doc_id = max((_safe_int(row.get('id')) for row in cursor.fetchall()), default=0) + 1
+        existing_doc_blocks = cursor.fetchall()
+        next_doc_id = max((_safe_int(row.get('id')) for row in existing_doc_blocks), default=0) + 1
+        # 仅复用内容和位置完全一致的块，不将标记范围扩大到已有块。
+        doc_block_ids = {
+            (row['filename'], row['start'], row['end'], row['content']): row['id']
+            for row in existing_doc_blocks
+        }
 
         alignment_rows = []
         details = []
         created_doc_blocks = 0
-        matched_doc_blocks = 0
+        reused_doc_blocks = 0
+        imported_doc_ranges = []
         matched_code_functions = 0
         unmatched_code_functions = []
         code_source_cache = {}
 
         for record in parsed_records:
             block_title = record['title'][:255]
-            matched_doc, doc_score = find_best_requirement_block(
-                record['title'], record['content'], doc_blocks
-            )
-            doc_match_type = 'existing'
-            if matched_doc is None:
-                matched_doc = {
-                    'id': next_doc_id,
-                    'name': block_title,
-                    'type': 'text',
-                    'filename': source_name,
-                    'documentId': source_name,
-                    'content': record['content'],
-                    'start': record['start'],
-                    'end': record['end'],
-                }
+            marked_doc = {
+                'id': next_doc_id,
+                'name': block_title,
+                'type': normalize_doc_block_type('', record['content']),
+                'filename': record['filename'],
+                'documentId': record['filename'],
+                'content': record['content'],
+                'start': record['start'],
+                'end': record['end'],
+            }
+            block_key = (record['filename'], record['start'], record['end'], record['content'])
+            if block_key in doc_block_ids:
+                marked_doc['id'] = doc_block_ids[block_key]
+                reused_doc_blocks += 1
+            else:
                 cursor.execute(
                     'INSERT INTO doc_blocks(project_id, id, name, filename, type, content, start, end, createdAt, updatedAt) '
                     'VALUES (%s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)',
                     (
-                        resolved_project_id,
-                        next_doc_id,
-                        block_title,
-                        source_name,
-                        'text',
-                        record['content'],
-                        record['start'],
-                        record['end'],
-                    )
+                        resolved_project_id, next_doc_id, block_title, record['filename'],
+                        marked_doc['type'], record['content'], record['start'], record['end'],
+                    ),
                 )
+                doc_block_ids[block_key] = next_doc_id
                 next_doc_id += 1
                 created_doc_blocks += 1
-                doc_match_type = 'created'
-            else:
-                matched_doc_blocks += 1
 
             selected_code_blocks, function_matches, unmatched_functions = match_code_blocks(
                 record['function_names'], code_blocks
             )
             matched_code_functions += len(function_matches)
             unmatched_code_functions.extend(unmatched_functions)
-            doc_ranges = [as_doc_range(matched_doc)]
+            doc_ranges = [as_doc_range(marked_doc)]
+            imported_doc_ranges.extend(doc_ranges)
             # 跳转和高亮使用字符偏移；代码块表只保存行号，因此导入时一并补齐。
             code_ranges = []
             for block in selected_code_blocks:
@@ -3578,8 +3580,8 @@ def import_manual_alignments():
                     code_source_cache[code_filename] = _regularize_file_content(raw_content or '', 'code')
                 code_ranges.append(as_code_range(block, code_source_cache[code_filename]))
             alignment_id_seed = (
-                f"{resolved_project_id}:{source_name}:{record['index']}:"
-                f"{record['content']}:{','.join(record['function_names'])}"
+                f"{resolved_project_id}:{record['filename']}:{record['start']}:{record['end']}:"
+                f"{','.join(record['function_names'])}"
             )
             alignment_id = 'manual_upload_' + uuid.uuid5(uuid.NAMESPACE_URL, alignment_id_seed).hex[:24]
             alignment_rows.append((
@@ -3600,22 +3602,37 @@ def import_manual_alignments():
             details.append({
                 'alignment_id': alignment_id,
                 'title': record['title'],
-                'requirement_block_id': matched_doc.get('id'),
-                'requirement_match': doc_match_type,
-                'requirement_similarity': round(doc_score, 4),
+                'requirement_block_id': marked_doc['id'],
+                'requirement_match': 'source_excerpt',
+                'source_filename': record['filename'],
                 'requested_functions': record['function_names'],
                 'matched_functions': function_matches,
                 'unmatched_functions': unmatched_functions,
                 'code_block_count': len(code_ranges),
             })
 
-        # 仅在文档转换、标记解析、需求及代码匹配全部成功后替换旧数据。
-        # 删除与插入处于同一事务，后续写入失败时会整体回滚，保留原对齐关系。
-        cursor.execute('SELECT COUNT(*) AS total FROM alignments WHERE project_id=%s', (resolved_project_id,))
-        replaced_alignments = _safe_int((cursor.fetchone() or {}).get('total'))
-        cursor.execute('DELETE FROM issues WHERE project_id=%s', (resolved_project_id,))
-        deleted_issues = cursor.rowcount
-        cursor.execute('DELETE FROM alignments WHERE project_id=%s', (resolved_project_id,))
+        # 同一项目内只替换需求范围重叠或导入 ID 相同的关系。
+        # 非冲突关系及其审查状态、缓存、问题单完全保留。
+        cursor.execute(
+            'SELECT id, docRanges FROM alignments WHERE project_id=%s FOR UPDATE',
+            (resolved_project_id,),
+        )
+        conflict_ids = sorted(find_conflicting_alignment_ids(
+            cursor.fetchall(), imported_doc_ranges, [row[0] for row in alignment_rows],
+        ))
+        replaced_alignments = len(conflict_ids)
+        deleted_issues = 0
+        for offset in range(0, len(conflict_ids), 500):
+            batch_ids = conflict_ids[offset:offset + 500]
+            placeholders = ','.join(['%s'] * len(batch_ids))
+            params = (resolved_project_id, *batch_ids)
+            cursor.execute(
+                f'DELETE FROM issues WHERE project_id=%s AND alignmentId IN ({placeholders})', params,
+            )
+            deleted_issues += cursor.rowcount
+            cursor.execute(
+                f'DELETE FROM alignments WHERE project_id=%s AND id IN ({placeholders})', params,
+            )
 
         cursor.executemany(
             '''
@@ -3624,10 +3641,6 @@ def import_manual_alignments():
                                    is_code_review, is_alignment, align_type)
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
                     CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, %s, %s, %s)
-            ON DUPLICATE KEY UPDATE
-                name=VALUES(name), docRanges=VALUES(docRanges), codeRanges=VALUES(codeRanges),
-                updatedAt=CURRENT_TIMESTAMP, is_code_review=VALUES(is_code_review),
-                is_alignment=VALUES(is_alignment), align_type=VALUES(align_type)
             ''',
             alignment_rows,
         )
@@ -3639,11 +3652,12 @@ def import_manual_alignments():
             'summary': {
                 'parsed_alignments': len(parsed_records),
                 'generated_alignments': len(alignment_rows),
-                'matched_requirement_blocks': matched_doc_blocks,
+                'matched_requirement_blocks': reused_doc_blocks,
                 'created_requirement_blocks': created_doc_blocks,
                 'matched_code_functions': matched_code_functions,
                 'unmatched_code_functions': unmatched_code_functions,
                 'replaced_alignments': replaced_alignments,
+                'replaced_alignment_ids': conflict_ids,
                 'deleted_issues': deleted_issues,
             },
             'details': details,
