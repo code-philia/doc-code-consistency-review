@@ -21,6 +21,7 @@ class DocConverter:
         """
         self.system = os.name  # 'nt'=Windows 'posix'=Linux
         self.remote_api = remote_api or os.getenv("WORD_CONVERT_API", "") or "http://10.123.0.230:5009/convert"
+        self.remote_vsd_api = os.getenv("VSD_CONVERT_API", "") or "http://10.123.0.230:5009/convert_vsd"
 
     def convert(self, doc_path, output_dir=None):
         """
@@ -71,6 +72,56 @@ class DocConverter:
         with open(output_path, "wb") as f:
             f.write(resp.content)
 
+        return output_path
+
+    def convert_vsd_to_png(self, vsd_path, output_dir=None):
+        """
+        将 .vsd/.vsdx/.emf/.wmf 渲染为 .png
+        : param vsd_path: 输入文件路径
+        : param output_dir: 输出目录，默认与输入文件同目录
+        : return: 转换后的 .png 绝对路径
+        """
+        ext = os.path.splitext(vsd_path)[1].lower()
+        if ext not in ('.vsd', '.vsdx', '.emf', '.wmf'):
+            raise ValueError(f'只支持 .vsd/.vsdx/.emf/.wmf 格式，当前: {ext}')
+
+        if self.system == 'nt':
+            return self._convert_vsd_local(vsd_path, output_dir)
+        else:
+            return self._convert_vsd_remote(vsd_path, output_dir)
+
+    @staticmethod
+    def _convert_vsd_local(vsd_path, output_dir):
+        """Windows 本地 LibreOffice 渲染"""
+        output_dir = os.path.abspath(output_dir or os.path.dirname(vsd_path))
+
+        cmd = ["soffice", "--headless", "--convert-to", "png", "--outdir", output_dir, vsd_path]
+        res = subprocess.run(cmd, check=True, capture_output=True, timeout=600)
+        # 文件无法识别时 soffice 兜底按纯文本导出乱码页，视为失败
+        if b'writer_png_Export' in res.stdout:
+            raise RuntimeError(f"文件未被识别为图形: {vsd_path}")
+
+        png_name = os.path.splitext(os.path.basename(vsd_path))[0] + ".png"
+        png_path = os.path.join(output_dir, png_name)
+        if not os.path.isfile(png_path):
+            raise RuntimeError(f"soffice 执行成功但文件未生成: {png_path}")
+        return png_path
+
+    def _convert_vsd_remote(self, vsd_path, output_dir):
+        """Linux 调用远程 Ubuntu 接口渲染"""
+        if not self.remote_vsd_api:
+            raise RuntimeError("Linux 环境需要配置 VSD_CONVERT_API 环境变量")
+
+        with open(vsd_path, "rb") as f:
+            files = {"file": (os.path.basename(vsd_path), f, "application/octet-stream")}
+            resp = requests.post(self.remote_vsd_api, files=files, timeout=600)
+        if resp.status_code != 200:
+            raise RuntimeError(f"远程转换失败: {resp.status_code} - {resp.text}")
+
+        png_name = os.path.splitext(os.path.basename(vsd_path))[0] + ".png"
+        output_path = os.path.join(output_dir, png_name)
+        with open(output_path, "wb") as f:
+            f.write(resp.content)
         return output_path
 
 
