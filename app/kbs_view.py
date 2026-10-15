@@ -3,6 +3,7 @@ import os
 
 from flask import Blueprint, request, jsonify, current_app
 from flask_login import login_required, current_user
+from kombu.transport.sqlalchemy import metadata
 
 from app.rag_chroma import rag_engine
 from utils.kb_permission import kb_perm_required
@@ -87,3 +88,21 @@ def my_kbs():
 
     kbs.sort(key=lambda x: x['name'])
     return jsonify({'status': 'success', 'kbs': kbs})
+
+
+@kbs_bp.route('/api/kb/update_case_field', methods=['POST'])
+@kb_perm_required(need="edit")
+def update_case_field():
+    data = request.get_json()
+    # print('收到更新请求: ', data)
+    collection = rag_engine.get_collection(data['kb_type'], data['kbName'])
+    existing = collection.get(ids=[data['id']])
+    if not existing['ids']:
+        return jsonify({'status': 'error', 'message': '未找到该条目: ' + str(data['id'])})
+    collection.update(
+        ids=[data['id']],
+        metadatas=[{data['field']: data['value']}]
+    )
+    after = collection.get(ids=[data['id']])
+    # print('更新后：', after['metadatas'])
+    return jsonify({'status': 'success'})

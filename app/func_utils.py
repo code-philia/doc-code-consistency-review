@@ -1,12 +1,21 @@
 import json
 import re
+import os
 from docxtpl import DocxTemplate
 from sqlalchemy import create_engine, text
 from .db import DB_CONFIG
 
+# MODEL_CONFIG = {
+    # "modelA": {"name": "qwen3.8-27b", "url": "http://10.123.0.196:6025/v1"},
+    # "modelB": {"name": "qwen3.8-27b-w8a8", "url": "http://10.123.0.196:1025/v1"},
+    # "modelC": {"name": "Qwen3.8-27B-FP8", "url": "http://192.168.0.112:8000/v1"},
+    # "modelD": {"name": "InCoder-32B", "url": "http://192.168.0.112:8000/v1"},
+    # "modelE": {"name": "Ornith-1.5-9B", "url": "http://192.168.0.68:8900/v1"}
+# }
+
 MODEL_CONFIG = {
     "modelA": {"name": "qwen3.8-27b", "url": "http://10.123.0.196:6025/v1"},
-    "modelB": {"name": "qwen3.8-27b-w8a8", "url": "http://10.123.0.196:1025/v1"}
+    "modelB": {"name": "InCoder-32B", "url": "http://10.123.0.196:1025/v1"},
 }
 
 OPERATION_TYPES = {
@@ -14,10 +23,14 @@ OPERATION_TYPES = {
     2: '自动审查',
     3: '自动对齐 代码=>需求',
     4: '自动对齐 需求=>代码',
-    5: '模型切换'
+    5: '模型切换',
+    6: '单独对齐 需求=>代码',
+    7: '单独对齐 代码=>需求',
+    8: '单独审查',
 }
 
 
+# 以下是服务于操作日志功能的函数
 def get_model_data(model_type):
     data = {
         "name": MODEL_CONFIG['modelA']['name'],
@@ -75,6 +88,7 @@ def record_user_operation(operation_type, current_user, logger, get_db, change_m
         return False
 
 
+# 以下是服务于导出结果功能的函数
 def get_alignments_by_project(project_id):
     """
     通过project_id 从alignments表中获取数据
@@ -544,12 +558,15 @@ def extract_vhdl_names(code: str) -> list[str]:
 def extract_names_by_language(code: str, language: str) -> list[str]:
     """按语言分派解析命名实体。language 支持：c/cpp/c++、verilog/systemverilog、vhdl。"""
     lang = language.strip().lower().replace('_', '').replace('.', '')
-    if lang in ('c', 'cpp', 'c++', 'cc', 'cxx', 'c11', 'c17'):
+    if lang in ('c', 'cpp', 'c++', 'cc', 'cxx', 'c11', 'c17', 'h'):
         return extract_func_names_regex(code)
     if lang in ('verilog', 'systemverilog', 'sv', 'v'):
         return extract_verilog_names(code)
     if lang in ('vhdl', 'vhd'):
         return extract_vhdl_names(code)
+
+    return []
+
     raise ValueError(
         f"不支持的语言: {language!r}（支持 c / cpp / c++ / verilog / systemverilog / vhdl）"
     )
@@ -653,6 +670,78 @@ def check_node_level(mermaid_code: str, target_name: str, level: int) -> bool:
             return True
 
     return False
+
+
+# 以下是自动添加头文件到对齐关系中功能的函数
+def parse_h_files(project_path):
+    """解析.h文件 获取数据"""
+    code_repo_dir = os.path.join(project_path, "code_repo")
+
+    data_one = []
+    data_two = []
+
+    # code_repo 目录不存在时直接返回空结果
+    if not os.path.isdir(code_repo_dir):
+        return data_one, data_two
+
+    for root, _, files in os.walk(code_repo_dir):
+        for filename in sorted(files):
+            if not filename.endswith(".h"):
+                continue
+
+            file_path = os.path.join(root, filename)
+            content = _read_file(file_path)
+            if not content.strip():
+                continue
+            lines = content.splitlines()
+
+            start_line = 1
+            end_line = len(lines)
+
+            # 数据一：直接作为列表对象返回
+            name = lines[0].strip() if lines else ""
+            data_one.append({
+                "name": name,
+                "file": filename,
+                "content": content,
+                "range": [start_line, end_line],
+            })
+
+            # 数据二
+            data_two.append({
+                "content": content,
+                "documentId": filename,
+                "end": len(content),
+                "endLine": end_line,
+                "filename": filename,
+                "start": 0,
+                "startLine": start_line,
+            })
+
+    return data_one, data_two
+
+
+def merge_data_lists(initial_data, new_data):
+    """
+    合并数据并去重
+    """
+    merged = list(initial_data) if initial_data else []
+    for item in new_data:
+        if item not in merged:
+            merged.append(item)
+    return merged
+
+
+def _read_file(file_path):
+    """读取文件内容，优先 UTF-8，兼容 GBK 等编码，全部失败时忽略无法解码的字节。"""
+    for encoding in ("utf-8", "gbk"):
+        try:
+            with open(file_path, "r", encoding=encoding) as f:
+                return f.read()
+        except UnicodeDecodeError:
+            continue
+    with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
+        return f.read()
 
 
 if __name__ == "__main__":

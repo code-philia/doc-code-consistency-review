@@ -84,12 +84,11 @@ def stop_task(task_id):
 
 @task_bp.route('/api/task-snapshot/<project_id>/<category>', methods=['GET'])
 def get_task_snapshot(project_id, category):
-
     db = get_db()
     cursor = db.cursor()
 
     cursor.execute("""SELECT task_id, next_task_id, task_type, task1_total, task2_total, current_total, 
-                    current_progress, state, title, is_running
+                    current_progress, state, title, is_running, alignment_id
                     FROM user_task_snapshot
                     WHERE project_id = %s AND task_category = %s
                     ORDER BY id DESC LIMIT 1""", (int(project_id), category))
@@ -111,8 +110,42 @@ def get_task_snapshot(project_id, category):
             'state': row['state'],
             'title': row['title'],
             'isRunning': bool(row['is_running']),
+            'alignment_id': row['alignment_id']
         }
     })
+
+
+@task_bp.route('/api/alignment-task-snapshot/<project_id>/<category>', methods=['GET'])
+def get_alignment_task_snapshot(project_id, category):
+    db = get_db()
+    cursor = db.cursor()
+
+    cursor.execute("""SELECT task_id, next_task_id, task_type, task1_total, task2_total, current_total, 
+                    current_progress, state, title, is_running, alignment_id
+                    FROM user_task_snapshot
+                    WHERE project_id = %s AND task_category = %s AND (is_running = 1 OR state= 'FAILURE')
+                    ORDER BY id ASC""", (int(project_id), category))
+
+    rows = cursor.fetchall()
+    if not rows:
+        return jsonify({'status': 'success', 'data': None})
+
+    tasks = []
+    for row in rows:
+        tasks.append({
+            'taskId': row['task_id'],
+            'nextTaskId': row['next_task_id'],
+            'type': row['task_type'],
+            'task1Total': row['task1_total'],
+            'task2Total': row['task2_total'],
+            'currentTotal': row['current_total'],
+            'currentProgress': row['current_progress'],
+            'state': row['state'],
+            'title': row['title'],
+            'isRunning': bool(row['is_running']),
+            'alignment_id': row['alignment_id']
+        })
+    return jsonify({'status': 'success', 'data': tasks})
 
 
 @task_bp.route('/api/task-snapshot/clear', methods=['POST'])

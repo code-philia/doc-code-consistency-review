@@ -282,7 +282,7 @@ def _candidate_functions_for_block(payload: Dict[str, object], block: Dict[str, 
     start_line, end_line = int(block_range[0]), int(block_range[1])
     candidates = []
     for function in (payload.get("functions") or {}).values():
-        if function.get("file") != file:
+        if Path(function.get("file")) != Path(file):
             continue
         func_start = int(function.get("line") or 0)
         func_end = int(function.get("end_line") or func_start)
@@ -308,7 +308,7 @@ def _candidate_functions_for_selection(
 ) -> List[Dict[str, object]]:
     candidates = []
     for function in (payload.get("functions") or {}).values():
-        if function.get("file") != file:
+        if Path(function.get("file")) != Path(file):
             continue
         func_start = int(function.get("line") or 0)
         func_end = int(function.get("end_line") or func_start)

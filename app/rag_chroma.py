@@ -189,6 +189,8 @@ class RAGEngine:
             "id": rule_id,
             "category": str(item_category or meta.get("category") or default_category),
             "source_file": source,
+            "violation_code": item['violation_code'],
+            "compliance_code": item['compliance_code']
         }
         return {
             "id": rule_id,
@@ -306,6 +308,8 @@ class RAGEngine:
             metadata[record_id] = {
                 "category": str(meta.get("category") or "编程规则"),
                 "source_file": self._normalize_rule_source(meta.get("source_file", "")),
+                "violation_code": meta.get("violation_code"),
+                "compliance_code": meta.get("compliance_code")
             }
         metadata_path = self._get_rules_metadata_path(kb_name)
         metadata_temp_path = f"{metadata_path}.tmp"
@@ -527,12 +531,14 @@ class RAGEngine:
 
     def add_issues(self, issues: List[Any], kb_type: str, kb_name: str):
         return self.add_rules(issues, kb_type, kb_name)
-        
-    def add_cases(self, cases: List[Any], kb_type: str, kb_name: str, mode: str = 'append', source_file: str = ''):
+
+    def add_cases(self, cases: List[Any], kb_type: str, kb_name: str,
+                  mode: str = 'append', source_file: str = ''):
         """
-        把 docx 解析出的案例数据写入知识库
-        mode: 'append'    追加（不动已有数据）
-              'overwrite' 覆盖（清空重建，同 add_rules）
+        把解析出的案例数据写入知识库
+        document = 标题+关键词+问题原因+改正措施（参与向量检索）
+        其余字段全部进 metadata（检索结果里可取回完整案例）
+        mode: 'append' 追加 / 'overwrite' 覆盖（清空重建）
         """
         if mode not in ('append', 'overwrite'):
             return {"status": "error", "message": f"不支持的模式: {mode}，只能是 append 或 overwrite"}
@@ -542,7 +548,6 @@ class RAGEngine:
             return {"status": "error", "message": f"知识库 {kb_name} 初始化失败"}
         client = col_info['client']
 
-        # 覆盖模式：清空重建（沿用 add_rules 的逻辑）
         if mode == 'overwrite':
             try:
                 client.delete_collection(COLLECTION_NAME)
@@ -560,29 +565,36 @@ class RAGEngine:
                 return {"status": "success", "message": "案例列表为空，已清空知识库"}
             return {"status": "success", "message": "案例列表为空，无数据导入"}
 
-        ids = []
-        documents = []
-        metadatas = []
-        # 追加模式下 id 加时间戳，防止和已有数据 id 冲突（upsert 同 id 会覆盖旧数据）
+        ids, documents, metadatas = [], [], []
         ts = datetime.now().strftime('%Y%m%d%H%M%S')
 
         print(f"[RAG] 正在以 {mode} 模式导入 {len(cases)} 条案例到 {kb_name}...")
         for idx, item in enumerate(cases):
             if isinstance(item, str):
-                title = ""
                 doc_content = item
-                meta = {"source_type": "imported_case"}
+                meta = {"source_type": "imported_case", "source_file": source_file}
             elif isinstance(item, dict):
                 title = item.get("title", "")
-                content = item.get("content", "")
-                # title 拼进正文头部：embedding 检索时标题是关键语义，召回更准
-                doc_content = f"{title}\n{content}" if title else content
+                keywords = item.get("keywords", "")
+                cause = item.get("cause", "")
+                fix = item.get("fix", "")
+                # 检索正文：标题+关键词+问题原因+改正措施
+                doc_content = '\n'.join(p for p in [title, keywords, cause, fix] if p.strip())
                 meta = {
                     "source_type": "imported_case",
-                    "source_file": source_file,  # ← 新增：来源文件名，delete_file 靠它删
+                    "source_file": source_file,
                     "title": title,
+                    "domain": item.get("domain", ""),
+                    "category": item.get("category", ""),
+                    "keywords": keywords,
+                    "intro": item.get("intro", ""),
+                    "summary": item.get("summary", ""),
+                    "cause": cause,
+                    "fix": fix,
+                    "bad_code": item.get("bad_code", ""),
+                    "good_code": item.get("good_code", ""),
+                    "lesson": item.get("lesson", ""),
                 }
-                # visio_files 是 list，Chroma metadata 只收标量，转逗号字符串
                 visio_files = item.get("visio_files", [])
                 if visio_files:
                     meta["visio_files"] = ",".join(visio_files)
@@ -592,7 +604,6 @@ class RAGEngine:
             if not doc_content.strip():
                 continue
 
-            # 确保 metadata 值都是标量（同 add_rules）
             for k, v in meta.items():
                 if not isinstance(v, (str, int, float, bool)):
                     meta[k] = str(v)
@@ -605,8 +616,7 @@ class RAGEngine:
         if ids:
             try:
                 collection.upsert(ids=ids, documents=documents, metadatas=metadatas)
-                count = len(ids)
-                return {"status": "success", "message": f"成功导入 {count} 条案例", 'count': count}
+                return {"status": "success", "message": f"成功导入 {len(ids)} 条案例"}
             except Exception as e:
                 print(f"[RAG] 写入失败: {e}")
                 return {"status": "error", "message": str(e)}

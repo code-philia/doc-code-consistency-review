@@ -462,11 +462,14 @@ def append_missing_doc_blocks(project_path, doc_ranges, block_type=''):
         next_id += 1
 
     if values:
-        cur.executemany(
-            'INSERT INTO doc_blocks(project_id, id, name, filename, type, content, start, end, createdAt, updatedAt) '
-            'VALUES (%s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)',
-            values
-        )
+        try:
+            cur.executemany(
+                'INSERT INTO doc_blocks(project_id, id, name, filename, type, content, start, end, createdAt, updatedAt) '
+                'VALUES (%s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)',
+                values
+            )
+        except Exception as e:
+            print(f"写入doc_blocks失败{e}")
 
 
 def append_missing_code_blocks(project_path, code_ranges):
@@ -510,8 +513,11 @@ def append_missing_code_blocks(project_path, code_ranges):
         next_id += 1
 
     if values:
-        cur.executemany(
-            'INSERT INTO code_blocks(project_id, id, name, file, start_line, end_line, type, code, related_id, related_range, createdAt, updatedAt) '
-            'VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)',
-            values
-        )
+        try:
+            cur.executemany(
+                'INSERT INTO code_blocks(project_id, id, name, file, start_line, end_line, type, code, related_id, related_range, createdAt, updatedAt) '
+                'VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)',
+                values
+            )
+        except Exception as e:
+            print(f"写入code_blocks失败{e}")

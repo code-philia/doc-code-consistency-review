@@ -107,6 +107,7 @@ def _resolve_requirement_title(
                     if title:
                         return title
                 break
+
     return _fallback_title(content)
 
 
@@ -134,9 +135,11 @@ def parse_manual_alignment_docx(source: str | Path | BinaryIO) -> List[Dict[str,
 
         function_names = _parse_function_names(entry_match.group(1))
         if not function_names:
-            raise ValueError(f"第 {index + 1} 个需求块的入口函数列表为空或格式无效")
-
+            function_names = ''
+            #raise ValueError(f"第 {index + 1} 个需求块的入口函数列表为空或格式无效")
+        
         content = match.group(1).strip()
+        
         if not content:
             raise ValueError(f"第 {index + 1} 个需求块内容为空")
         parsed.append({
@@ -175,7 +178,8 @@ def parse_manual_alignment_text(source: str) -> List[Dict[str, Any]]:
 
         function_names = _parse_function_names(entry_match.group(1))
         if not function_names:
-            raise ValueError(f"第 {index + 1} 个需求块的入口函数列表为空或格式无效")
+            function_names = ''
+            #raise ValueError(f"第 {index + 1} 个需求块的入口函数列表为空或格式无效")
 
         raw_content = match.group(1)
         leading = len(raw_content) - len(raw_content.lstrip())
@@ -186,16 +190,53 @@ def parse_manual_alignment_text(source: str) -> List[Dict[str, Any]]:
         if not content:
             raise ValueError(f"第 {index + 1} 个需求块内容为空")
 
-        inside_heading = next(
-            (heading for heading in headings if content_start <= heading.start() < content_end),
-            None,
-        )
-        preceding_heading = next(
-            (heading for heading in reversed(headings) if heading.end() <= match.start()),
-            None,
-        )
-        title_heading = inside_heading or preceding_heading
-        title = _clean_title_text(title_heading.group(1)) if title_heading else _fallback_title(content)
+        # inside_heading = next(
+            # (heading for heading in headings if content_start <= heading.start() < content_end),
+            # None,
+        # )
+        # preceding_heading = next(
+            # (heading for heading in reversed(headings) if heading.end() <= match.start()),
+            # None,
+        # )
+        # --- 从内容第一行提取标题 ---
+        title = ""
+        # 1. 尝试从 content 的第一行提取
+        first_line = content.split('\n')[0].strip()
+        
+        # 如果第一行不为空，且看起来像标题（包含非空字符），则尝试清洗它
+        if first_line:
+            match_title = re.match(r"^\s*[#+]*\s*(.+?)\s*$", first_line)
+            
+            if match_title:
+                title = match_title.group(1).strip()
+            else:
+                # 如果正则没匹配到（比如第一行没有 # 符号），直接取第一行作为标题
+                title = first_line
+        
+        # 2. 如果第一行提取失败（例如第一行是空的），再 fallback 到查找外部 Markdown 标题
+        if not title:
+            # 查找内部标题
+            inside_heading = next(
+                (heading for heading in headings if content_start <= heading.start() < content_end),
+                None,
+            )
+            # 查找前序标题 (使用 content_start)
+            preceding_heading = next(
+                (heading for heading in reversed(headings) if heading.end() <= content_start),
+                None,
+            )
+            
+            title_heading = inside_heading or preceding_heading
+            if title_heading:
+                title = _clean_title_text(title_heading.group(1))
+            else:
+                title = _fallback_title(content)
+
+        # 3. 额外清理：如果标题里还残留了 # 号（防止正则没完全覆盖的情况）
+        if '#' in title:
+            title = title.replace("#", "").strip()
+ 
+        #print('title:', title)
         parsed.append({
             "index": index + 1,
             "title": title,

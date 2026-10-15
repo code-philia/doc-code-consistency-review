@@ -1,11 +1,13 @@
 import json
 import os
 import re
+import traceback
 import uuid
 
 from flask import request, jsonify, Blueprint
 from flask_login import current_user
 
+from app.call_graph import ensure_project_call_graph, resolve_code_block_to_function, query_function_graph
 from app.db import get_db
 from utils.alignment_relations import sync_alignment_relations, sync_on_dialog_open
 
@@ -70,7 +72,7 @@ def api_alignments():
         )
         rel_rows = cur.fetchall()
 
-        doc_map = {}   # alignment_id -> [doc block_id, ...]
+        doc_map = {}  # alignment_id -> [doc block_id, ...]
         code_map = {}  # alignment_id -> [code block_id, ...]
         doc_ids = set()
         for r in rel_rows:
@@ -381,7 +383,7 @@ def offsets_from_line_range(content, start_line, end_line):
         if i + 1 == end_line:
             end_offset = current + len(line)  # 行尾偏移不含换行符
         if end_line > len(lines):
-            end_offset = current              # endLine 超出文件长度
+            end_offset = current  # endLine 超出文件长度
             break
         current += line_len
     return {'start': start_offset, 'end': end_offset}
@@ -401,7 +403,7 @@ def read_project_file(project_path, rel_file, repo_dir='code_repo'):
         with open(full, 'r', encoding='utf-8', errors='replace') as f:
             return f.read()
     except OSError as e:
-        # print(f'读取失败: err={e}')
+        print(f'读取失败: err={e}')
         return None
 
 
@@ -468,6 +470,189 @@ def build_code_ranges(cur, project_id, code_ids, project_path=None):
     return ranges
 
 
+def query_call_graph_related_ranges(project_path, project_id, blocks,
+                                    max_depth=1):
+    """
+    核心：给定若干块 {'file', 'start_line', 'end_line'}，
+    返回调用图关联区间 dict {(file, start_line, end_line): {'name', 'content'}}。
+    调用图不可用时返回空 dict（退化为不扩展）。
+    """
+    if not blocks or not project_path:
+        return {}
+
+    direction = 'forward'
+    max_depth = max(1, min(int(max_depth or 1), 8))  # 与 preview 接口同口径
+
+    ensure_result = ensure_project_call_graph(project_path)
+    if not ensure_result.get('payload'):
+        return {}
+
+    extra = {}
+    for b in blocks:
+        function_id = resolve_code_block_to_function(
+            project_path, project_id, b['file'], b['start_line'], b['end_line'])
+        if not function_id:
+            continue
+        preview = query_function_graph(
+            project_path, function_id, max_depth=max_depth, direction=direction)
+        for r in preview.get('code_ranges') or []:
+            f = r.get('file') or r.get('filename') or r.get('documentId')
+            sl, el = r.get('startLine'), r.get('endLine')
+            if sl is None and isinstance(r.get('range'), (list, tuple)) and len(r['range']) == 2:
+                sl, el = r['range']  # 兼容 range: [start, end] 结构
+            if not f or not sl or not el:
+                continue
+            extra.setdefault((f, int(sl), int(el)),
+                             {'name': r.get('name') or '', 'content': r.get('content') or ''})
+    return extra
+
+
+def _range_strictly_contains(outer, inner):
+    """outer 严格包含 inner：同文件、行号范围包住且不完全相等。行号缺失时判 False。"""
+    if any(v is None for v in (outer[1], outer[2], inner[1], inner[2])):
+        return False
+    return (outer[0] == inner[0]
+            and outer[1] <= inner[1] and outer[2] >= inner[2]
+            and (outer[1] < inner[1] or outer[2] > inner[2]))
+
+
+def _keep_outermost(candidates):
+    """
+    统一收尾过滤（选中块 + 扩展块汇成候选集后只走这一道）：
+      - 完全相同（同 file+行号）：去重，保留先入的；
+      - 同文件存在严格包含关系：剔除被包住的内层，只留最外层（覆盖最全）。
+    candidates: [{'key': (file, start_line, end_line), ...}]
+    """
+    kept = []
+    for i, c in enumerate(candidates):
+        drop = False
+        for j, o in enumerate(candidates):
+            if i == j:
+                continue
+            if o['key'] == c['key'] and j < i:
+                drop = True  # 完全相同：后来者让位
+                break
+            if _range_strictly_contains(o['key'], c['key']):
+                drop = True  # 被更外层包住：剔除
+                break
+        if not drop:
+            kept.append(c)
+    return kept
+
+
+def expand_code_ids_by_call_graph(cur, project_id, code_ids, project_path,
+                                  max_depth=1):
+    """
+    id 壳：选中 code_ids -> 扩展 + 统一过滤后的 code_ids。
+    流程：选中块与调用图关联区间（只匹配 code_blocks 已有块，不 insert）
+          汇成候选集，最后一道 _keep_outermost 统一过滤。
+    返回 (过滤后的 code_ids, 关联块数)。
+    """
+    if not code_ids or not project_path:
+        return list(code_ids), 0
+
+    placeholders = ','.join(['%s'] * len(code_ids))
+    cur.execute(
+        f"SELECT id, file, start_line, end_line FROM code_blocks "
+        f"WHERE project_id = %s AND id IN ({placeholders})",
+        (project_id, *code_ids),
+    )
+    blocks = cur.fetchall()
+
+    # 候选集 = 选中块
+    candidates = [{'key': (b['file'], b['start_line'], b['end_line']), 'id': b['id']}
+                  for b in blocks]
+
+    # 调用图关联区间：匹配 code_blocks 已有块后并入候选集（不去重不过滤，收尾统一做）
+    extra_ranges = query_call_graph_related_ranges(
+        project_path, project_id, blocks, max_depth)
+    if extra_ranges:
+        cur.execute(
+            "SELECT id, file, start_line, end_line FROM code_blocks WHERE project_id = %s",
+            (project_id,),
+        )
+        index = {(r['file'], r['start_line'], r['end_line']): r['id'] for r in cur.fetchall()}
+        seen = {c['key'] for c in candidates}
+        for k in extra_ranges:
+            if k in seen:
+                continue
+            cid = index.get(k)
+            if cid is None:  # 关联函数不在表里就跳过，不补建
+                continue
+            seen.add(k)
+            candidates.append({'key': k, 'id': cid})
+
+    # 统一收尾过滤
+    kept = _keep_outermost(candidates)
+    original = set(code_ids)
+    added = sum(1 for c in kept if c['id'] not in original)
+    return [c['id'] for c in kept], added
+
+
+def expand_code_ranges_by_call_graph(code_ranges, project_id, project_path,
+                                     max_depth=1):
+    """
+    range 壳：选中 codeRanges -> 扩展 + 统一过滤后的 codeRanges。
+    供传 codeRanges/docRanges 的对齐接口（如旧页面 /project/alignments）使用；
+    新增关联区间结构与旧页面 addToAlignment 写入的格式一致。
+    返回 (过滤后的 codeRanges, 新增关联区间数)。
+    """
+    if not code_ranges:
+        return list(code_ranges or []), 0
+
+    def _key(r):
+        return (r.get('filename') or r.get('file') or r.get('documentId'),
+                r.get('startLine'), r.get('endLine'))
+
+    blocks = []
+    for r in code_ranges:
+        f = r.get('filename') or r.get('file') or r.get('documentId')
+        if f and r.get('startLine') and r.get('endLine'):
+            blocks.append({'file': f, 'start_line': r['startLine'], 'end_line': r['endLine']})
+
+    # 候选集 = 选中区间
+    candidates = [{'key': _key(r), 'range': r} for r in code_ranges]
+    original_keys = {c['key'] for c in candidates}
+
+    # 调用图关联区间：组装成 codeRange 结构后并入候选集（收尾统一过滤）
+    extra_ranges = query_call_graph_related_ranges(
+        project_path, project_id, blocks, max_depth)
+    if extra_ranges:
+        seen = set(original_keys)
+        file_cache = {}
+        for (f, sl, el), info in extra_ranges.items():
+            if (f, sl, el) in seen:
+                continue
+            seen.add((f, sl, el))
+            if f not in file_cache:
+                file_cache[f] = read_project_file(project_path, f, 'code_repo')
+            content = file_cache[f]
+            if content is not None:
+                offsets = offsets_from_line_range(content, sl, el)
+                start, end = offsets['start'], offsets['end']
+                lines = re.split(r'\r\n|\r|\n', content)
+                code_text = '\n'.join(lines[sl - 1:el])
+            else:
+                start, end, code_text = None, None, ''
+            candidates.append({
+                'key': (f, sl, el),
+                'range': {
+                    'documentId': f,
+                    'filename': f,
+                    'start': start,
+                    'end': end,
+                    'content': info.get('content') or code_text,
+                    'startLine': sl,
+                    'endLine': el,
+                },
+            })
+
+    # 统一收尾过滤
+    kept = _keep_outermost(candidates)
+    added = sum(1 for c in kept if c['key'] not in original_keys)
+    return [c['range'] for c in kept], added
+
+
 # ==================== 保存对齐 ====================
 # POST /api/alignment/save
 # body: {"project_id": 1, "path": "/项目路径(可选)", "doc_block_id": 5, "code_ids": [12, 13]}
@@ -484,6 +669,14 @@ def api_alignment_save():
 
         db = get_db()
         cur = db.cursor()
+
+        # 调用图关联扩展（前端勾选"含关联代码块"时传 expand_call_graph=true）
+        expand_added = 0
+        if body.get('expand_call_graph'):
+            code_ids, expand_added = expand_code_ids_by_call_graph(
+                cur, project_id, code_ids, project_path,
+                max_depth=body.get('call_graph_depth') or 1
+            )
 
         doc_ranges = build_doc_ranges(cur, project_id, [doc_block_id])
         code_ranges = build_code_ranges(cur, project_id, code_ids, project_path)
@@ -506,22 +699,23 @@ def api_alignment_save():
             """,
             (
                 align_id,
-                current_user.user_id,   # ← 与 add_alignment 中取值方式保持一致
+                current_user.user_id,  # ← 与 add_alignment 中取值方式保持一致
                 project_id,
                 name,
                 0,
                 '',
                 json.dumps(doc_ranges, ensure_ascii=False),
                 json.dumps(code_ranges, ensure_ascii=False),
-                0,          # is_code_review
+                0,  # is_code_review
                 'req2code',  # align_type：手动对齐固定 需求->代码
-                1,          # is_alignment
+                1,  # is_alignment
             ),
         )
 
         sync_alignment_relations(project_id)  # 重建关系表
-        return ok({'id': align_id})
+        return ok({'id': align_id, 'expand_added': expand_added})
     except Exception as e:
+        traceback.print_exc()
         return err(e)
 
 
@@ -542,7 +736,7 @@ def api_alignment_update():
         align_id = body.get('id')
         project_id = body.get('project_id')
         project_path = body.get('path')
-        doc_block_ids = body.get('doc_block_ids')   # 关键：不传 = 需求块没变
+        doc_block_ids = body.get('doc_block_ids')  # 关键：不传 = 需求块没变
         code_ids = body.get('code_ids') or []
         if not align_id or not project_id:
             return err('缺少参数: id / project_id')
@@ -557,6 +751,14 @@ def api_alignment_update():
         row = cur.fetchone()
         if not row:
             return err(f'对齐记录不存在: id={align_id}')
+
+        # 调用图关联扩展（与 save 同口径）
+        expand_added = 0
+        if body.get('expand_call_graph'):
+            code_ids, expand_added = expand_code_ids_by_call_graph(
+                cur, project_id, code_ids, project_path,
+                max_depth=body.get('call_graph_depth') or 1
+            )
 
         code_ranges = build_code_ranges(cur, project_id, code_ids, project_path)
 
@@ -588,7 +790,7 @@ def api_alignment_update():
             if not doc_ranges:
                 return err('需求块不存在: doc_block_ids=' + ','.join(map(str, doc_block_ids)))
             if row.get('align_type') != 'code2req':
-                new_name = doc_ranges[0]['name']   # req2code：name 跟随新需求块
+                new_name = doc_ranges[0]['name']  # req2code：name 跟随新需求块
             is_alignment = 1 if (doc_ranges and code_ranges) else 0
             cur.execute(
                 """
@@ -632,7 +834,7 @@ def api_alignment_update():
         db.commit()
 
         sync_alignment_relations(project_id)
-        return ok({'id': align_id})
+        return ok({'id': align_id, 'expand_added': expand_added})
     except Exception as e:
         return err(e)
 
@@ -659,6 +861,38 @@ def api_alignment_delete():
 
         sync_alignment_relations(project_id)  # sync 会把这条对齐的关系行一起清掉
         return ok({'id': align_id})
+    except Exception as e:
+        return err(e)
+
+
+# ---- 批量删除对齐（多选删除） ----
+# POST /api/alignment/batch_delete
+# body: {"ids": ["manual_align_xxx", ...], "project_id": 1}
+# 说明：与单删同口径，区别是整批删完只触发一次 sync 重建关系表
+@align_relation_bp.route('/api/alignment/batch_delete', methods=['POST'])
+def api_alignment_batch_delete():
+    try:
+        body = request.get_json() or {}
+        ids = body.get('ids') or []
+        project_id = body.get('project_id')
+        if not ids or not project_id:
+            return err('缺少参数: ids / project_id')
+
+        db = get_db()
+        cur = db.cursor()
+
+        placeholders = ','.join(['%s'] * len(ids))
+        cur.execute(
+            f"DELETE FROM alignments WHERE project_id = %s AND id IN ({placeholders})",
+            (project_id, *ids),
+        )
+        deleted = cur.rowcount
+        db.commit()
+
+        # 整批删完只重建一次关系表
+        sync_alignment_relations(project_id)
+
+        return ok({'deleted': deleted})
     except Exception as e:
         return err(e)
 

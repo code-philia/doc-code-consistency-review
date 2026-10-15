@@ -1,11 +1,15 @@
 import os
 import threading
 
+import redis
 from celery import chain
 from docx.shared import Pt, RGBColor
 from flask_login import login_manager, login_required, current_user
 from pathlib import Path
 from typing import Optional
+
+from utils.typical_case import parse_typical_cases, parse_single_typical_case, detect_document_structure
+from .alignment_relations import expand_code_ranges_by_call_graph
 from .code_block import get_all_code_blocks, get_codefile_blocks
 from utils.kb_permission import kb_perm_required
 from utils.word_parser import preprocess_files
@@ -36,7 +40,9 @@ from .func_utils import (
     render_doc,
     extract_names_by_language,
     get_elements_until_same,
-    check_node_level
+    check_node_level,
+    parse_h_files,
+    merge_data_lists,
 )
 
 
@@ -62,7 +68,7 @@ from .utils import get_all_files_with_relative_paths, parse_markdown, split_code
 from callgraph.text_encoding import read_source_file
 from .agent import query_generated_requirement, query_related_code, query_related_code_graph_rerank, query_review_result, query_flow_chart, query_related_requirement, query_code_abstract, query_codefile_abstract, query_codefile_from_abstract
 from .agent import query_related_code_by_feedback, query_review_result_by_feedback, query_related_requirement_by_feedback
-from .rag_chroma import rag_engine
+from .rag_chroma import rag_engine, RAGEngine
 from .doc_block import chunk_markdown
 from .doc_block_integrity import (
     load_project_doc_metadata,
@@ -115,9 +121,9 @@ from collections import defaultdict
 from sqlalchemy import create_engine
 import pymysql
 
-from .utils import parse_programming_rules, parse_issue_reports, parse_typical_cases, parse_typical_cases_new, detect_document_structure, parse_check_lists, format_rules_for_rag, format_issues_for_rag, format_cases_for_rag, read_docx_text
+from .utils import parse_programming_rules, parse_issue_reports, parse_check_lists, format_rules_for_rag, format_issues_for_rag, format_cases_for_rag, read_docx_text
 from .utils import convert_docfile_to_markdown
-from .agent import smart_parse_doc
+from .agent import smart_parse_doc, md_image_pipeline_parse
 
 # 配置日志
 handler = logging.StreamHandler(sys.stdout)
@@ -144,6 +150,11 @@ SECRET_LEVEL_EXTENSION_MAP = {
     'secret': '秘密',
     'confidential': '机密'
 }
+
+# redis 过期时间
+PREVIEW_TTL = 60 * 60  # 60分钟
+# db3 专门用来放解析预览数据
+redis_client = redis.Redis(host='127.0.0.1', port=6379, db=3, decode_responses=True)
 
 
 def project_now_str():
@@ -346,7 +357,7 @@ def _match_related_items_to_code_blocks(related_items, all_code_blocks):
     return _dedupe_code_blocks(matched)
 
 
-def _expand_code_blocks_with_call_graph_for_alignment(project_path, project_id, seed_blocks):
+def _expand_code_blocks_with_call_graph_for_alignment(project_path, project_id, seed_blocks, max_depth):
     if not project_path or not seed_blocks:
         return []
 
@@ -374,7 +385,7 @@ def _expand_code_blocks_with_call_graph_for_alignment(project_path, project_id, 
             graph = query_function_graph(
                 project_path,
                 function_id,
-                max_depth=CALL_GRAPH_ALIGN_DEPTH,
+                max_depth=max_depth,
                 direction="both",
             )
             for code_range in graph.get('code_ranges') or []:
@@ -612,6 +623,7 @@ def create_project():
     project_id = data.get('project_id')
     parseDocMethod = data.get('parseDocMethod')
     project_secret_level = data.get('projectSecretLevel')
+    model_type = getattr(current_user, 'default_model_key', None)
     #print(f'parseDocMethod=======:{parseDocMethod}')
     
     code = project_location.split('_')[-1]
@@ -624,7 +636,7 @@ def create_project():
     if creation_type == 'blank':
         return create_blank_project(project_name, project_location, parseDocMethod,project_secret_level)
     elif creation_type == 'folder':
-        return create_project_from_folder(project_name, project_location, parseDocMethod, project_secret_level,project_id=project_id)
+        return create_project_from_folder(project_name, project_location, parseDocMethod, project_secret_level, model_type, project_id=project_id)
     else:
         return jsonify({"status": "error", "message": "无效的创建类型。"}), 400
 
@@ -678,7 +690,7 @@ def create_blank_project(project_name, project_location, parseDocMethod, project
         return jsonify({"status": "error", "message": f"创建目录或文件时出错: {e}"}), 500
 
 
-def create_project_from_folder(project_name, folder_path, parseDocMethod, project_secret_level, project_id=None):
+def create_project_from_folder(project_name, folder_path, parseDocMethod, project_secret_level, model_type, project_id=None):
     """处理从现有文件夹创建项目的逻辑"""
     project_path = folder_path # 项目路径就是用户选择的文件夹
     if not os.path.isdir(project_path):
@@ -709,7 +721,7 @@ def create_project_from_folder(project_name, folder_path, parseDocMethod, projec
                 break
 
         if has_docx:
-            convert_doc_to_markdown(doc_repo_path, parseDocMethod)
+            convert_doc_to_markdown(doc_repo_path, parseDocMethod, model_type, md_image_pipeline_parse)
             # 转换后重新获取文档文件列表
             doc_files = get_all_files_with_relative_paths(doc_repo_path, type ='doc')
 
@@ -1314,6 +1326,7 @@ def upload_files_async():
     file_type = request.form.get('fileType')
     files = request.files.getlist('files')
     parseDocMethod = request.form.get('parseDocMethod')
+    model_type = getattr(current_user, 'default_model_key', None)
 
     if not all([project_path, project_id, file_type, files]):
         return jsonify({"status": "error", "message": "请求参数不完整。"}), 400
@@ -1333,7 +1346,7 @@ def upload_files_async():
 
         # ===== 提交 Celery 任务 =====
         from tasks import upload_files_task
-        task = upload_files_task.delay(project_path, file_type, parseDocMethod, temp_files)
+        task = upload_files_task.delay(project_path, file_type, parseDocMethod, temp_files, model_type)
 
         # ===== 插状态表 =====
         title = temp_files[0]['origin_name'] if len(temp_files) == 1 else f'{len(temp_files)} 个文件'
@@ -1352,7 +1365,7 @@ def upload_files_async():
         return jsonify({"status": "error", "message": str(e)}), 500
 
 
-def do_upload_files_logic(project_path, file_type, files, parseDocMethod, task=None):
+def do_upload_files_logic(project_path, file_type, files, parseDocMethod, model_type, task=None):
     files = preprocess_files(files)
 
     try:
@@ -1438,6 +1451,16 @@ def do_upload_files_logic(project_path, file_type, files, parseDocMethod, task=N
                     file.save(doc_file_path)
                     if filename.endswith('.docx'):
                         convert_docfile_to_markdown(doc_file_path, doc_repo_path, parseDocMethod)
+
+                        # 处理docx文件中的图片,在md文件生成之后
+                        converted_repo_path = os.path.join(os.path.dirname(doc_repo_path), "doc_repo_converted")
+                        fileName = os.path.basename(doc_file_path)
+                        fileNamePrefix = fileName.split('.')[0]
+                        savedDir = os.path.join(converted_repo_path, fileNamePrefix)
+                        savedName = f"{fileNamePrefix}.md"
+                        mdFilePath = os.path.join(savedDir, savedName)
+                        # imageFilePath = os.path.join(savedDir, "media")
+                        md_image_pipeline_parse(mdFilePath, model_type)
 
             metadata['doc_files'] = get_all_files_with_relative_paths(doc_repo_path, type='doc')
 
@@ -2146,7 +2169,7 @@ def auto_markdown_split():
                         req_block = {
                             'id': next_block_id,
                             'name':category,
-                            'type': 'text',
+                            'type': category,
                             'filename': doc_name,
                             'documentId': doc_name,
                             'content': doc_range.get('content'),
@@ -2192,7 +2215,6 @@ def auto_markdown_split():
             req_blocks = []
 
             source_doc_repo, source_doc_files = load_project_doc_metadata(project_path)
-
             # 处理每个markdown文件
             next_block_id = 1
             for md_file in md_files:
@@ -2258,18 +2280,28 @@ def get_export_tasks():
     获取导出记录列表(兼轮询查询)
     """
     project_id = request.args.get('project_id', type=int)
+    is_result = request.args.get('is_result', type=int)
 
     db = get_db()
     cursor = db.cursor()
 
     try:
-        cursor.execute("""
-            SELECT id, task_id, status, filename, created_at, completed_at, error_msg
-            FROM export_tasks
-            WHERE project_id = %s AND export_type = 'reverse_requirement'
-            ORDER BY created_at DESC
-            LIMIT 20
-        """, (project_id, ))
+        if is_result == 1:
+            cursor.execute("""
+                        SELECT id, task_id, status, filename, created_at, completed_at, error_msg
+                        FROM export_tasks
+                        WHERE project_id = %s AND export_type = 'result_requirement'
+                        ORDER BY created_at DESC
+                        LIMIT 1
+                    """, (project_id,))
+        else:
+            cursor.execute("""
+                SELECT id, task_id, status, filename, created_at, completed_at, error_msg
+                FROM export_tasks
+                WHERE project_id = %s AND export_type = 'reverse_requirement'
+                ORDER BY created_at DESC
+                LIMIT 20
+            """, (project_id, ))
 
         tasks = []
         rows = cursor.fetchall()
@@ -2336,7 +2368,7 @@ def download_file(filename):
     try:
         temp_dir = os.path.join(os.path.dirname(__file__), 'temp_exports')
         file_path = os.path.join(temp_dir, filename)
-
+        is_result = request.args.get('is_result', type=int)
         if not os.path.exists(file_path):
             return jsonify({'status': 'error', 'message': '文件不存在'}), 404
 
@@ -2344,12 +2376,13 @@ def download_file(filename):
         with open(file_path, 'rb') as f:
             file_data = f.read()
 
-        # 立即删除临时文件
-        # try:
-        #     os.remove(file_path)
-        #     print(f"已删除临时文件: {file_path}")
-        # except Exception as e:
-        #     print(f"删除临时文件失败: {e}")
+        # 结果导出需要立即删除临时文件
+        if is_result == 1:
+            try:
+                os.remove(file_path)
+                print(f"已删除临时文件: {file_path}")
+            except Exception as e:
+                print(f"删除临时文件失败: {e}")
 
         # 根据文件类型设置MIME类型
         if filename.endswith('.zip'):
@@ -2677,151 +2710,27 @@ def align_requirement_to_project_addprompt():
     2026-03-20更新：根据用户提示词优化输出结果
     """
     data = request.json
-    doc_ranges = data.get('docRanges', [])
-    abstract = data.get('codeFileAbstract', {})
-    project_path = data.get('projectPath', '')
-    codeRanges_aligned = data.get('codeRanges', [])
-    userPrompt = data.get('userInputPrompt', [])
     project_id = data.get('project_id')
     user_id = getattr(current_user, 'user_id', None)
     model_type = getattr(current_user, 'default_model_key', None)
-    print('/api/align-requirement-to-project-addprompt, project_id', project_id)
-    # abstract = get_project_abstract(project_id)
+    from tasks import single_align_req2code
+    task = single_align_req2code.delay(data, user_id, model_type)
+    record_user_operation(6, current_user, logger, get_db)
+    # 新增: 写入用户任务快照
+    db = get_db()
+    cursor = db.cursor()
 
-    doc_name = doc_ranges[0]['filename']
+    # 插入新的
+    cursor.execute("""INSERT INTO user_task_snapshot 
+                               (user_id, project_id, task_id, task_type,
+                               state, title, is_running, task_category, alignment_id)
+                               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                   (
+                       user_id, project_id, task.id, 'single',
+                       'PENDING', '单独对齐-req2code', 1, 'single_req2code', data.get('align_id')
+                   ))
 
-
-    # 获取项目中所有代码文件
-    code_repo_path = os.path.join(project_path, 'code_repo')
-    all_files = get_all_files_with_relative_paths(code_repo_path, 'code')
-
-    # 拼接所有docRanges的content作为requirement_text
-    requirement_text = '\n\n'.join([doc_range.get('content', '') for doc_range in doc_ranges if doc_range.get('content')])
-    if not requirement_text or not project_path:
-        return jsonify({"status": "error", "message": "缺少需求内容或项目路径参数"}), 400
-
-    # 如果有多个代码文件，执行检索代码摘要
-    file_abstract = abstract.get('data', abstract) if isinstance(abstract, dict) else abstract
-    if len(all_files) > 1:
-        # 基于需求，利用大模型检索代码摘要，先定位代码文件
-        # 调用llm
-        file_name_list = query_codefile_from_abstract(requirement_text, file_abstract, model_type)
-        
-        # 解析异常，返回空列表时
-        # 过滤掉含有乱码的代码摘要（作为被定位的代码文件防止遗漏），重新调用大模型定位代码文件
-        FILE_MAX_LIMIT = ALIGN_FILE_ABSTRACT_BATCH_LIMIT
-        if not file_name_list:
-            filter_non_file, filter_file_abstract, file_cnt = filter_non_abstract_files(file_abstract)
-            
-            # 代码摘要数量小于阈值时，可以直接调用
-            if file_cnt <=FILE_MAX_LIMIT:
-                # 调用llm
-                file_name_list = query_codefile_from_abstract(requirement_text, filter_file_abstract, model_type)
-                #print(file_name_list)
-            
-            # 可能由于代码摘要过多，影响大模型分析理解而报错
-            else:
-                # 对代码摘要分批次处理
-                file_name_list = []
-                file_cnt = 0
-                batch_file_abstract = {}
-                for key, value in filter_file_abstract.items():
-                    file_cnt += 1
-                    batch_file_abstract[key] = value
-                    if file_cnt >= FILE_MAX_LIMIT:
-                        file_cnt = 0
-                        batch_file_name_list = query_codefile_from_abstract(requirement_text, batch_file_abstract, model_type)
-                        file_name_list += batch_file_name_list
-            
-            # 谨防遗漏，将有摘要是乱码的代码文件全部放入候选区
-            if not file_name_list:
-                file_name_list += filter_non_file 
-            #print(file_name_list)
-        
-    # 如果只有一个代码文件，就不检索代码摘要
-    else:
-        file_name_list = all_files
-
-    # 尝试初始化RAG引擎，以便在agent中使用
-    # try:
-        # rag_engine.initialize(project_path)
-    # except Exception as e:
-        # print(f"[Align] RAG initialize failed: {e}")
-
-    try:
-        code_ranges = []
-        # 遍历经过代码摘要筛选的代码文件
-        for file_name in file_name_list:
-            # 假设 file_name 是一个字典，例如：{"filename": "main.py"}
-            if isinstance(file_name, dict):
-                file_name = file_name.get("filename", file_name.get("file", ""))
-
-            # 确保 file_name 是字符串
-            
-            if not isinstance(file_name, (str, bytes, os.PathLike)):
-                continue
-            
-            all_code_blocks = _get_or_build_code_blocks_for_file(project_path, file_name, project_id)
-            if not all_code_blocks:
-                continue
-
-            # 调用对齐函数获取种子代码块
-            seed_related_code = query_related_code_by_feedback(
-                requirement_text,
-                all_code_blocks,
-                codeRanges_aligned,
-                userPrompt,
-                model_type,
-                block_limit=50,
-                user_id=user_id,
-                project_path=project_path
-            )
-            
-            try:
-                seed_related_code = _trim_seed_related_code_items(seed_related_code)
-                try:
-                    seed_blocks = include_related_blocks(seed_related_code, all_code_blocks)
-                except Exception as exc:
-                    logger.info(f"related_id 扩展失败，使用基础匹配结果: {exc}")
-                    seed_blocks = _match_related_items_to_code_blocks(seed_related_code, all_code_blocks)
-
-                seed_blocks = _dedupe_code_blocks(seed_blocks)
-                graph_blocks = _expand_code_blocks_with_call_graph_for_alignment(project_path, project_id, seed_blocks)
-                candidate_blocks = _dedupe_code_blocks(seed_blocks + graph_blocks)
-
-                final_blocks = []
-                if graph_blocks:
-                    reranked_code = query_related_code_graph_rerank(
-                        requirement_text,
-                        seed_blocks,
-                        candidate_blocks,
-                        model_type
-                    )
-                    final_blocks = _match_related_items_to_code_blocks(reranked_code, candidate_blocks)
-
-                if not final_blocks:
-                    final_blocks = seed_blocks
-
-                code_ranges.extend(_code_blocks_to_code_ranges(project_path, final_blocks))
-                                
-            except Exception as e:
-                logger.error(f"add related_code failed: {e}", exc_info=True)
-                
-        #logger.info("对齐结果...................")
-        #logger.info(code_ranges)
-        #sys.exit()
-
-        return jsonify({
-            "status": "success",
-            "codeRanges": code_ranges
-        })
-
-    except Exception as e:
-        return jsonify({
-            "status": "error",
-            "message": f"对齐过程中出错: {str(e)}"
-        }), 500
-
+    return jsonify({"status": "success", "task_id": task.id})
 
 
 @bp.route('/api/generate-flowchart', methods=['POST'])
@@ -3155,178 +3064,35 @@ def review_alignment():
 # 需要异步处理
 @bp.route('/api/review-alignment-addprompt', methods=['POST'])
 def review_alignment_addprompt():
-    from tasks import _normalize_kb_type_for_use, gen_requirement
     data = request.json
     project_path = data.get('projectPath')
-    doc_file = data.get('docFile')
     alignment = data.get('alignment')
-    userPrompt = data.get('userInputPrompt', [])
     project_id = data.get('project_id')
     prompt_type = data.get('promptType')
     model_type = getattr(current_user, 'default_model_key', None)
+    user_id = getattr(current_user, 'user_id', None)
 
     if not all([project_path, project_id, alignment]) and not prompt_type:
         return jsonify({"status": "error", "message": "Missing required parameters"}), 400
 
-    # 尝试初始化RAG引擎
-    # try:
-        # rag_engine.initialize()
-    # except Exception as e:
-        # print(f"[Review] RAG initialize failed: {e}")
+    from tasks import single_review
+    task = single_review.delay(data, user_id, model_type)
+    record_user_operation(8, current_user, logger, get_db)
+    # 新增: 写入用户任务快照
+    db = get_db()
+    cursor = db.cursor()
 
-    # 获取选定的 knowledge base
-    selected_rule_kbs = []
-    selected_issue_kbs = []
-    try:
-        metadata_file = os.path.join(project_path, 'metadata.json')
-        if os.path.exists(metadata_file):
-            with open(metadata_file, 'r', encoding='utf-8') as f:
-                metadata = json.load(f)
-                selected_kbs = metadata.get('selected_kbs', [])
-                selected_rule_kbs = [kb['name'] for kb in selected_kbs if
-                                     _normalize_kb_type_for_use(kb.get('type')) == 'rule']
-                selected_issue_kbs = [kb['name'] for kb in selected_kbs if
-                                      _normalize_kb_type_for_use(kb.get('type')) == 'issue']
-    except Exception as e:
-        logger.error(str(e), exc_info=True)
+    # 插入新的
+    cursor.execute("""INSERT INTO user_task_snapshot 
+                                   (user_id, project_id, task_id, task_type,
+                                   state, title, is_running, task_category, alignment_id)
+                                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                   (
+                       user_id, project_id, task.id, 'single',
+                       'PENDING', '单独审查', 1, 'single_review', data.get('align_id')
+                   ))
 
-    # 检索上下文
-    retrieved_rules = []
-    retrieved_issues = []
-
-    doc_ranges = alignment.get('docRanges', [])
-    code_ranges = alignment.get('codeRanges', [])
-    reviewThoughts = alignment.get('reviewThoughts', [])
-
-    # 构造查询文本
-    query_text = ""
-    if doc_ranges:
-        query_text += doc_ranges[0].get('content', '') + "\n"
-    if code_ranges:
-        query_text += code_ranges[0].get('content', '')
-
-    # 检索规则
-    for kb_name in selected_rule_kbs:
-        for item_data in rag_engine.get_all_rule_items('rule', kb_name, limit=None):
-            content = item_data.get('content', '')
-            if content:
-                retrieved_rules.append({
-                    'kb_name': kb_name,
-                    'content': content,
-                    'meta': item_data.get('meta', {})
-                })
-
-    # 检索问题单
-    for kb_name in selected_issue_kbs:
-        collection = rag_engine.get_collection('issue', kb_name)
-        if collection:
-            results = collection.query(query_texts=[query_text], n_results=3)
-            if results and results['documents']:
-                for doc in results['documents'][0]:
-                    retrieved_issues.append(doc)
-
-    # 1. 调用 agent 获取审查结果
-    review_process, issue = query_review_result_by_feedback(
-        doc_ranges,
-        code_ranges,
-        reviewThoughts,
-        userPrompt,
-        model_type,
-        rules=retrieved_rules,
-        issues=retrieved_issues,
-        user_id=current_user.user_id,
-        project_path=project_path,
-        prompt_type=prompt_type)
-
-    # 2. 更新对齐关系
-    alignment['isReviewed'] = True
-    alignment['reviewThoughts'] = review_process
-
-    if isinstance(issue, list):
-        issues_list = [x for x in issue if isinstance(x, dict)]
-    elif isinstance(issue, dict):
-        issues_list = [issue]
-    else:
-        issues_list = []
-
-    # 需求反生成
-    #generated_requirement, mermaid_code = gen_requirement(doc_ranges, code_ranges)
-    generated_requirement = ""
-    mermaid_code =""
-    
-    conn = get_db()
-    cur = conn.cursor()
-
-    try:
-        cur.execute(
-            'UPDATE alignments SET isReviewed=1, reviewThoughts=%s, GenReq=%s, GenMermaid=%s, updatedAt=CURRENT_TIMESTAMP '
-            'WHERE id=%s and project_id=%s',
-            (alignment.get('reviewThoughts') or '', generated_requirement or '', mermaid_code or '',
-             alignment.get('id'), project_id)
-        )
-
-        if issues_list:
-            cur.execute(f"SELECT displayId FROM issues WHERE displayId LIKE 'ISSUE-%' and project_id={project_id}")
-            used = set()
-            for r in cur.fetchall():
-                disp = r['displayId']
-                if disp and disp.startswith('ISSUE-'):
-                    try:
-                        used.add(int(disp.split('-')[1]))
-                    except Exception as e:
-                        logger.error(str(e), exc_info=True)
-
-            next_number = (max(used) + 1) if used else 1
-
-            #brief_req = alignment.get('docRanges', [{}])[0].get('content', '') or ''
-            #brief_code = alignment.get('codeRanges', [{}])[0].get('content', '') or ''
-
-            doc_ranges_safe = alignment.get('docRanges', []) or []
-            code_ranges_safe = alignment.get('codeRanges', []) or []
-            brief_req = doc_ranges_safe[0].get('content', '') if doc_ranges_safe else ''
-            brief_code = code_ranges_safe[0].get('content', '') if code_ranges_safe else ''
-            related_doc_file = (
-                doc_file
-                or (doc_ranges_safe[0].get('filename', '') if doc_ranges_safe else '')
-                or (code_ranges_safe[0].get('filename', '') if code_ranges_safe else '')
-            )
-
-            for one in issues_list:
-                display_id = f"ISSUE-{next_number:03d}"
-                next_number += 1
-
-                severity = one.get('level') or one.get('severity')
-                title = one.get('summary') or one.get('title') or ''
-                content = one.get('description') or one.get('content') or ''
-                status = one.get('status') or 'unconfirmed'
-
-                cur.execute(
-                    'INSERT INTO issues(user_id,project_id,displayId,alignmentId,severity,title,content,status,'
-                    'relatedDocFile,relatedRequirementId,briefRequirement,briefCode,category,createdAt,updatedAt) '
-                    'VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)',
-                    (
-                        current_user.user_id,
-                        project_id,
-                        display_id,
-                        alignment.get('id'),
-                        severity,
-                        title,
-                        content,
-                        status,
-                        related_doc_file if related_doc_file else alignment.get('codeRanges').get('filename'),
-                        alignment.get('id'),
-                        brief_req,
-                        brief_code,
-                        alignment.get('align_type') if alignment.get('align_type') else 'codeReview'
-                    )
-                )
-
-    except Exception as e:
-        conn.rollback()
-        logger.error(f"审查失败 user_prompt2: {str(e)}", exc_info=True)
-        return {"status": "error", "message": f"Failed to save review result: {str(e)}"}
-
-    return {"status": "success", "createdIssues": len(issues_list)}
+    return jsonify({"status": "success", "task_id": task.id})
 
 
 @bp.route('/api/clear-alignment-review', methods=['POST'])
@@ -3940,11 +3706,13 @@ def get_alignments():
 
         return jsonify({"status": "error", "message": f"读取对齐数据失败: {e}"}), 500
 
+
 @bp.route('/project/alignments', methods=['POST'])
 def add_alignment():
     """添加或更新对齐关系到数据库，并自动创建相关的块"""
     project_path = request.args.get('path')
     project_id = request.args.get('project_id')
+    state = request.args.get('state', 'false')
     new_alignment = request.json
     if not project_path or not new_alignment or 'id' not in new_alignment:
         return jsonify({"status": "error", "message": "缺少项目路径或无效的对齐数据。"}), 400
@@ -3960,6 +3728,15 @@ def add_alignment():
     if doc_ranges and code_ranges:
         is_alignment = 1
 
+    is_c_type = False
+    try:
+        current_filename = new_alignment.get('codeRanges')[-1]["filename"]
+        language_type = Path(current_filename).suffix.strip().replace('.', '')
+        if language_type in ('c', 'cpp', 'c++', 'cc', 'cxx', 'c11', 'c17', 'h'):
+            is_c_type = True
+    except BaseException as e:
+        is_c_type = False
+
     # --- 自动创建块的逻辑 ---
     try:
         # 1. 处理需求块
@@ -3968,6 +3745,10 @@ def add_alignment():
 
         # 2. 处理代码块
         if code_ranges:
+            if state == 'true' and is_c_type:
+                # 自动加入project下所有的.h文件到对齐关系里
+                code_block_data, alignment_data = parse_h_files(project_path)
+                code_ranges = merge_data_lists(code_ranges, alignment_data)
             append_missing_code_blocks(project_path, code_ranges)
 
     except Exception as e:
@@ -3978,44 +3759,7 @@ def add_alignment():
     generated_requirement = ''
     mermaid_code = ''
 
-    # 反生成需求+流程图
-    # try:
-        # requirement_content = new_alignment.get('docRanges')
-        # code_content = new_alignment.get('codeRanges')
-
-        # # if not code_content:
-        # #     return jsonify({"status": "error", "message": "Missing code content"}), 400
-
-        # # 构建代码块列表，格式与现有函数兼容
-        # code_blocks = []
-        # if isinstance(code_content, list):
-            # for code_block in code_content:
-                # code_blocks.append({
-                    # 'filename': code_block.get('filename', 'unknown'),
-                    # 'content': code_block.get('content', '')
-                # })
-        # else:
-            # # 如果是字符串，创建单个代码块
-            # code_blocks.append({
-                # 'filename': 'code',
-                # 'content': code_content
-            # })
-
-        # # 调用LLM生成需求，传入参考需求内容
-        # generated_requirement = query_generated_requirement(code_blocks, requirement_content or "")
-
-        # # 调用LLM生成流程图
-        # mermaid_code = query_flow_chart(code_content if isinstance(code_content, str) else
-                                       # '\n\n'.join([block.get('content', '') for block in code_content]))
-
-
-    # except Exception as e:
-        # print(f"Error generating reverse requirement: {str(e)}")
-        # logger.info(f"Error generating reverse requirement: {str(e)}")
-        # #return jsonify({"status": "error", "message": f"Failed to generate reverse requirement: {str(e)}"}), 500
-
     try:
-        # conn = get_db_conn(project_path)
         conn = get_db()
         cur = conn.cursor()
         
@@ -4052,9 +3796,6 @@ def add_alignment():
             )
         )
 
-        
-        # conn.commit()
-        # conn.close()
         return jsonify({"status": "success"}), 200
     except Exception as e:
         traceback.print_exc()
@@ -4069,15 +3810,15 @@ def delete_alignment():
     project_path = request.args.get('path')
     alignment_id = request.args.get('id')
     project_id = request.args.get('project_id')
-
+    user_id = current_user.user_id
     all_delete = request.args.get('all')
-    selected_doc_file = request.args.get('selected_doc_file')
+    selected_doc_file = request.args.get('selected_doc_file')  # 点击删除按钮对应文件
     if all_delete:
         try:
             conn = get_db()
             cur = conn.cursor()
-            sql = "DELETE FROM alignments WHERE project_id=%s AND docRanges LIKE %s"
-            params = (project_id, f"%{selected_doc_file}%")
+            sql = "DELETE FROM alignments WHERE project_id=%s AND align_type=%s AND user_id=%s AND docRanges LIKE %s"
+            params = (project_id, "req2code", user_id, f"%{selected_doc_file}%")
             cur.execute(sql, params)
             return jsonify({"status": "success"}), 200
         except Exception as e:
@@ -4304,6 +4045,35 @@ def delete_issue(issue_id):
         conn = get_db()
         cur = conn.cursor()
         cur.execute('DELETE FROM issues WHERE id=%s and project_id=%s', (issue_id, project_id))
+        # conn.commit()
+        # conn.close()
+        return jsonify({'status': 'success', 'message': '问题单删除成功'})
+    except Exception as e:
+        return jsonify({'status': 'error', 'message': str(e)})
+
+@bp.route('/project/issues/all', methods=['DELETE'])
+def delete_issues():
+    try:
+        project_path = request.args.get('path')
+        project_id = request.args.get('project_id')
+        data = request.get_json()
+        id_all = data.get('ids', [])
+        if not project_path:
+            return jsonify({'status': 'error', 'message': '缺少项目路径参数'})
+        if not id_all:
+            return jsonify({'status': 'error', 'message': '缺少需要删除的问题单'})
+        # init_project_db(project_path)
+        # conn = get_db_conn(project_path)
+        conn = get_db()
+        cur = conn.cursor()
+
+        id_all = [int(i) for i in id_all]
+
+        placeholders = ','.join(['%s'] * len(id_all))
+        sql = f'DELETE FROM issues WHERE id IN ({placeholders}) AND project_id=%s'
+        params = tuple(id_all) + (project_id,)
+        cur.execute(sql, params)
+
         # conn.commit()
         # conn.close()
         return jsonify({'status': 'success', 'message': '问题单删除成功'})
@@ -6047,133 +5817,34 @@ def align_code_to_requirement():
 @bp.route('/api/align-code-to-requirement-addprompt', methods=['POST'])
 def align_code_to_requirement_addprompt():
     """为单个代码块在项目中查找相关需求"""
-    try:
-        data = request.json
-        code_ranges = data.get('codeRanges', [])
-        project_path = data.get('projectPath', '')
-        userPrompt = data.get('userInputPrompt', [])
-        project_id = data.get('project_id')
-        reqRanges_aligned = data.get('docRanges', [])
-        model_type = getattr(current_user, 'default_model_key', None)
-        if not code_ranges or not project_path:
-             return jsonify({"status": "error", "message": "缺少代码内容或项目路径参数"}), 400
 
-        # 获取选定的 align 类型知识库
-        selected_align_kbs = []
-        try:
-            metadata_file = os.path.join(project_path, 'metadata.json')
-            if os.path.exists(metadata_file):
-                with open(metadata_file, 'r', encoding='utf-8') as f:
-                    metadata = json.load(f)
-                    selected_kbs = metadata.get('selected_kbs', [])
-                    selected_align_kbs = [kb['name'] for kb in selected_kbs if kb.get('type') in ('align', 'history_align')]
-        except Exception:
-            pass
+    data = request.json
+    code_ranges = data.get('codeRanges', [])
+    project_path = data.get('projectPath', '')
+    project_id = data.get('project_id')
+    model_type = getattr(current_user, 'default_model_key', None)
+    user_id = getattr(current_user, 'user_id', None)
+    if not code_ranges or not project_path:
+        return jsonify({"status": "error", "message": "缺少代码内容或项目路径参数"}), 400
 
-        all_doc_blocks, all_original_doc_blocks, blocks_by_file = _get_doc_blocks_for_matching(project_path, project_id)
-        if not all_doc_blocks:
-            return jsonify({"status": "success", "docRanges": []})
+    from tasks import single_align_code2req
+    task = single_align_code2req.delay(data, user_id, model_type)
+    record_user_operation(7, current_user, logger, get_db)
+    # 新增: 写入用户任务快照
+    db = get_db()
+    cursor = db.cursor()
 
-        # 如果没有选择任何 align 知识库，使用原来的 LLM 逻辑
-        if not selected_align_kbs:
+    # 插入新的
+    cursor.execute("""INSERT INTO user_task_snapshot 
+                                   (user_id, project_id, task_id, task_type,
+                                   state, title, is_running, task_category, alignment_id)
+                                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                   (
+                       user_id, project_id, task.id, 'single',
+                       'PENDING', '单独对齐-code2req', 1, 'single_code2req', data.get('align_id')
+                   ))
 
-            code_content = '\n\n'.join([code_range.get('content', '') for code_range in code_ranges if code_range.get('content')])
-
-            # 调用LLM
-            related_reqs = query_related_requirement_by_feedback(
-                code_content,
-                reqRanges_aligned,
-                all_doc_blocks,
-                userPrompt,
-                model_type,
-                block_limit=50,
-                project_path=project_path
-            )
-
-            doc_ranges = _match_doc_ranges_from_related_reqs(related_reqs, blocks_by_file)
-
-            return jsonify({
-                "status": "success",
-                "docRanges": doc_ranges
-            })
-
-        # 如果选择了 align 知识库，使用 RAG 进行检索
-        try:
-            rag_engine.initialize() # 确保初始化
-        except Exception as e:
-            print(f"[Align] RAG initialize failed: {e}")
-
-        code_content = '\n\n'.join([code_range.get('content', '') for code_range in code_ranges if code_range.get('content')])
-
-        all_retrieved_items = []
-        for kb_name in selected_align_kbs:
-            # 检索 'align' 类型的知识库
-            # 注意：align 知识库里存储的是历史对齐数据
-            # 这里的检索策略可以是：用代码去搜相关的历史对齐，然后把历史对齐中的文档部分作为推荐
-
-            # 暂时假设 rag_chroma 提供了 query 接口，如果没有需要添加
-            # 这里先模拟直接调用 collection.query
-            collection = rag_engine.get_collection('align', kb_name)
-            if collection:
-                results = collection.query(
-                    query_texts=[code_content],
-                    n_results=5 # Top 5 per KB
-                )
-
-                if results and results['documents']:
-                    for i, doc in enumerate(results['documents'][0]):
-                        meta = results['metadatas'][0][i]
-                        # 历史对齐数据通常包含 code_text 和 doc_text (query_text)
-                        # 我们需要提取其中的 doc 部分
-                        # 在 build_from_json 中，document 是 doc_text, meta 中有 code_text
-                        # 但我们现在是用 code 去搜 doc，所以 doc 正好是 document
-                        all_retrieved_items.append({
-                            'content': doc,
-                            'score': results['distances'][0][i] if results['distances'] else 0,
-                            'meta': meta
-                        })
-
-        # 对所有结果排序
-        all_retrieved_items.sort(key=lambda x: x['score']) # distance 越小越好
-        top_items = all_retrieved_items[:5]
-
-        # 构造返回结果
-        # 注意：这里返回的是参考的历史对齐文档内容，而不是当前项目中的具体需求块
-        # 前端可能需要展示这些参考内容供用户选择，或者作为提示
-        # 但目前的接口契约是返回 docRanges (当前项目的需求块)
-        # 这是一个逻辑断层：历史对齐是"参考"，而不是"直接结果"
-        # 如果要用历史对齐来辅助定位当前项目的需求，需要两步：
-        # 1. 检索历史对齐 -> 得到相关的历史需求描述
-        # 2. 用历史需求描述去匹配当前项目的需求块 (类似 query_related_requirement)
-
-        history_doc_contents = [item['content'] for item in top_items]
-        combined_history_content = "\n".join(history_doc_contents)
-
-        # 使用历史需求内容 + 代码内容 共同作为 Query 去查询当前项目需求
-        enhanced_query = f"Code:\n{code_content}\n\nRelated History Requirements:\n{combined_history_content}"
-
-        # 调用LLM (使用增强后的 Query)
-        related_reqs = query_related_requirement(
-            enhanced_query,
-            all_doc_blocks,
-            model_type,
-            block_limit=50,
-            icl_examples=top_items,
-            project_path=project_path
-        )
-
-        doc_ranges = _match_doc_ranges_from_related_reqs(related_reqs, blocks_by_file)
-
-        return jsonify({
-            "status": "success",
-            "docRanges": doc_ranges,
-            "debug_info": "Used history alignment for enhancement"
-        })
-
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        return jsonify({"status": "error", "message": f"对齐过程中出错: {str(e)}"}), 500
+    return jsonify({"status": "success", "task_id": task.id})
         
 
 # 1. 获取标注文件列表
@@ -6202,87 +5873,19 @@ def list_annotation_files():
 @bp.route('/api/rag/build', methods=['POST'])
 @kb_perm_required(need="edit")
 def build_rag_db():
-    model_type = getattr(current_user, 'default_model_key', None)
-    if request.content_type and 'multipart/form-data' in request.content_type:
-        data = request.form
-        uploaded_files = request.files.getlist('annotationFiles')
-        uploaded_files = preprocess_files(request.files.getlist('annotationFiles'))
-    else:
-        data = request.json or {}
-        uploaded_files = []
-
-    project_path = data.get('projectPath') or PROJECT_ROOT # Default to system root if not provided
-    kb_type = data.get('kbType', 'other')
-    source_file_name = data.get('sourceFileName')
-
-    # User provided KB Name, default to filename without extension
+    data = request.json
     kb_name = data.get('kbName')
+    kb_type = data.get('kbType', 'other')
     append_mode = data.get('append', False)
+    source_file_name = data.get('sourceFileName')
+    task_id = data.get('taskId') or data.get('task_id')
+    run_id = uuid.uuid4().hex[:6]
+
     if not kb_name or ' ' in kb_name:
-        return jsonify({"status": "error", "message": "知识库名称不能为空，且不能包含空格"})
+        return jsonify({"status": "error", "message": "知识库名称不能为空，且不能包含空格"}), 400
 
-
-    try:
-        rag_engine.initialize() # Ensure root exists
-    except Exception as e:
-        return jsonify({"status": "error", "message": f"初始化失败: {str(e)}"})
-
-    # Resolve source file path robustly:
-    # 1) try raw filename/path first (preserve spaces/Chinese),
-    # 2) then try secure_filename fallback for local upload temp files.
-    annotation_files = []
-    temp_dir = os.path.join(PROJECT_ROOT, 'temp_uploads')
-
-    if uploaded_files:
-        for f in uploaded_files:
-            if f and f.filename:
-                #safe_name = secure_filename(f.filename)
-                safe_name = f.filename
-                target = os.path.join(temp_dir, safe_name)
-                if os.path.exists(target):
-                    name, ext = os.path.splitext(safe_name)
-                    target = os.path.join(temp_dir, f"{name}_{int(time.time()*1000)}{ext}")
-                f.save(target)
-                annotation_files.append(target)
-    else:
-        # 服务器文件模式
-        raw = data.get('annotationFiles')
-        if isinstance(raw, str):
-            annotation_files = [raw]
-        elif isinstance(raw, list):
-            annotation_files = raw
-
-    if not annotation_files:
-        return jsonify({'status': 'error', 'message': '参数缺失: annotationFile'})
-
-    def normalize_kb_type(raw_type):
-        mapping = {
-            "rule": "coding_rule",
-            "issue": "history_issue",
-            "history_align": "align",
-            "align": "align",
-            "case": "typical_case",
-            "coding_rule": "coding_rule",
-            "history_issue": "history_issue",
-            "typical_case": "typical_case",
-            "checklist": "checklist",
-            "other": "other"
-        }
-        return mapping.get((raw_type or "other").strip(), "other")
-
-    def resolve_processing_type(raw_type):
-        normalized = normalize_kb_type(raw_type)
-        if normalized in ["coding_rule", "rule"]:
-            return "rule"
-        elif normalized in ["checklist"]:
-            return "checklist"
-        elif normalized == "history_issue":
-            return "issue"
-        elif normalized == "typical_case":
-            return "typical_case"
-        elif normalized == "align":
-            return "align"
-        return "other"
+    if not task_id:
+        return jsonify({"status": "error", "message": "缺少 taskId，请先预览"}), 400
 
     def save_kb_metadata(k_type, k_name, total_count=0):
         try:
@@ -6306,181 +5909,198 @@ def build_rag_db():
                     "create_time": datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
                     "update_time": datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
                     "doc_count": total_count,
-                    "source_file": normalized_source_name
+                    "source_file": source_file_name
                 }
             with open(meta_file, 'w', encoding='utf-8') as f:
                 json.dump(meta, f, ensure_ascii=False, indent=2)
         except Exception as e:
             print(f"[KB] 保存元数据失败: {e}")
 
-    # 循环处理每个文件 累加count
-    total_count = 0
-    results = []
+    def resolve_processing_type(raw_type):
+        normalized = normalize_kb_type(raw_type)
+        if normalized in ["coding_rule", "rule"]:
+            return "rule"
+        elif normalized in ["checklist"]:
+            return "checklist"
+        elif normalized == "history_issue":
+            return "issue"
+        elif normalized == "typical_case":
+            return "typical_case"
+        elif normalized == "align":
+            return "align"
+        return "other"
 
-    for idx, raw_annotation_file in enumerate(annotation_files):
-        # === 找文件路径 (原逻辑) ===
+    def _normalize_source_name(name: str) -> str:
+        s = str(name or "").strip()
+        if not s:
+            return ""
+        # 统一为仅文件名，避免完整路径导致同一上传被分裂成多个“文档”
+        s = s.replace("\\", "/")
+        s = s.split("/")[-1].strip()
+        return s
 
-        candidates = []
-        if raw_annotation_file:
-            if os.path.isabs(raw_annotation_file):
-                candidates.append(raw_annotation_file)
-            else:
-                candidates.extend([
-                    os.path.join(TESTDATA_DIR, raw_annotation_file),
-                    os.path.join(temp_dir, raw_annotation_file),
-                    os.path.join(PROJECT_ROOT, raw_annotation_file),
-                    raw_annotation_file
-                ])
+    try:
+        cache_key = f'rag:preview:{task_id}'
+        raw = redis_client.get(cache_key)
 
-        full_path = ""
-        for candidate in candidates:
-            if candidate and os.path.exists(candidate):
-                full_path = candidate
-                break
+        if not raw:
+            return jsonify({"status": "error", "message": "预览数据已过期或不存在，请重新预览"}), 400
 
-        if not full_path:
-            results.append({
-                "file": raw_annotation_file,
-                "status": "error",
-                "message": "找不到文件",
-            })
-        
-        try:
-            json_data = None
+        preview_result = json.loads(raw)
+        redis_client.delete(cache_key)
 
-            # Ensure kb_type is standardized for processing
-            processing_type = resolve_processing_type(kb_type)
+        rag_engine = RAGEngine()
+        rag_engine.initialize()
 
-            # === Word 文档处理逻辑 ===
-            if full_path.lower().endswith('.docx'):
-                print(f"[RAG] 解析文档: {full_path}, 类型: {processing_type}")
+        processing_type = resolve_processing_type(kb_type)
+        total_count = 0
+        all_success = True
+        file_results = []
 
-                # 1. 编程规则
-                if processing_type == 'rule':
-                    raw_rules = parse_programming_rules(full_path)
-                    if not raw_rules:
-                        doc_text = read_docx_text(full_path)
-                        raw_rules = smart_parse_doc(doc_text, model_type, type='rule')
-                    if raw_rules:
-                        # 编码规则使用 Markdown 保存，避免拆成向量条目后只能按相似度取样。
-                        json_data = raw_rules
+        for idx, file_data in enumerate(preview_result):
+            items = file_data.get('preview_data', [])
+            filename = file_data.get('filename', 'preview_import')
+            base_name = _normalize_source_name(source_file_name or filename or 'preview')
+            src_name = f"{base_name}_{run_id}"
 
-                # 2. 问题单
-                elif processing_type == 'issue':
-                    raw_issues = parse_issue_reports(full_path)
-                    if not raw_issues:
-                        doc_text = read_docx_text(full_path)
-                        raw_issues = smart_parse_doc(doc_text, model_type, type='issue')
-                    if raw_issues:
-                        json_data = format_issues_for_rag(raw_issues)
-
-                # 3. 对齐知识/其他
-                elif processing_type in ['other', 'align']:
-                    doc_text = read_docx_text(full_path)
-                    raw_data = smart_parse_doc(doc_text, model_type, type='rule')
-                    if raw_data:
-                        json_data = format_rules_for_rag(raw_data)
-                        
-                # 4. 典型案例
-                elif processing_type == 'typical_case':
-                    doc = Document(full_path)
-                    mode = detect_document_structure(doc)
-                    print(f"=== 检测到文档结构模式: {mode} ===")
-                    if  mode== 'standard':
-                        cases = parse_typical_cases(full_path, visio_dir='visio_files')
-                    else:
-                        cases = parse_typical_cases_new(full_path, visio_dir='visio_files')
-                    normalized_source_name = re.sub(r'\s+', '_', source_file_name or os.path.basename(full_path))
-                    res = rag_engine.add_cases(cases, kb_type, kb_name, source_file=normalized_source_name)
-                    results.append({'file': raw_annotation_file, 'status': 'success', 'count': res.get('count')})
-                    continue
-                
-                # 5. 必查清单
-                elif processing_type == 'checklist':
-                    raw_keys = parse_check_lists(full_path)
-                    if not raw_keys:
-                        doc_text = read_docx_text(full_path)
-                        raw_keys = smart_parse_doc(doc_text, model_type, type='issue')
-                    if raw_keys:
-                        json_data = format_cases_for_rag(raw_keys)
-                
-                
-            # === JSON 逻辑 ===
-            elif full_path.lower().endswith('.json'):
-                with open(full_path, 'r', encoding='utf-8') as f:
-                    json_data = json.load(f)
-
-
-            else:
-                results.append({"file": raw_annotation_file, "status": "error", "message": "不支持的文件格式"})
-                continue
-
-            if not json_data:
-                results.append({"file": raw_annotation_file, "status": "error", "message": "文档解析失败"})
-                continue
-            
-            normalized_source_name = re.sub(r'\s+', '_', source_file_name or os.path.basename(full_path))
+            # 多文件时：第一个文件按 append_mode，后续文件强制 append（不清空）
             is_append = append_mode or (idx > 0)
 
+            result_info = {'file': filename, 'status': 'error', 'count': 0}
+
             if processing_type in ('rule', 'checklist'):
+                # === rule/checklist：调用 add_rules_markdown ===
                 result = rag_engine.add_rules_markdown(
-                    json_data,
+                    items,  # json_data
                     kb_type=processing_type,
                     kb_name=kb_name,
                     append=is_append,
-                    source_file=normalized_source_name
+                    source_file=src_name
                 )
-                if result.get("status") == "success":
-                    count = result.get("count", 0)
-                    total_count = result.get("total_count", total_count + count)
-                    results.append({
-                        'file': raw_annotation_file,
-                        'status': 'success',
-                        'count': count
-                    })
+                if result.get('status') == 'success':
+                    result_info['status'] = 'success'
+                    result_info['count'] = result.get('count', 0)
+                    total_count = result.get('total_count', total_count)
                 else:
-                    results.append({
-                        'file': raw_annotation_file,
-                        'status': 'error',
-                        'message': result.get('message')
-                    })
-                continue
-            
-            temp_json = full_path + '.parsed.json'
-            with open(temp_json, 'w', encoding='utf-8') as f:
-                json.dump(json_data, f, ensure_ascii=False, indent=2)
+                    all_success = False
+                    result_info['message'] = result.get('message', '')
 
-            result = rag_engine.build_from_json(
-                temp_json,
-                kb_type=processing_type,
-                kb_name=kb_name,
-                append=is_append,
-                source_file=normalized_source_name
-            )
-            if result.get("status") == "success":
-                match = re.search(r'(\d+)', result.get("message", ""))
-                count = int(match.group(1)) if match else 0
-                total_count += count
-                results.append({'file': raw_annotation_file, 'status': 'success', 'count': count})
-                try:
-                    os.remove(temp_json)
-                except:
-                    pass
+            elif processing_type == 'typical_case':
+                # === typical_case：调用 add_cases（默认 append）===
+                # 非 append 且第一个文件时，手动清空
+                # if not is_append:
+                #     try:
+                #         col_info = rag_engine._get_or_create_collection(processing_type, kb_name)
+                #         collection = col_info['collection']
+                #         all_ids = collection.get(limit=999999)['ids']
+                #         if all_ids:
+                #             collection.delete(ids=all_ids)
+                #     except Exception:
+                #         pass
+
+                res = rag_engine.add_cases(
+                    items,  # cases
+                    processing_type,
+                    kb_name,
+                    source_file=src_name
+                )
+                result_info['status'] = 'success'
+                result_info['count'] = res.get('count', 0)
+                # add_cases 没有返回 total_count，后面统一 count
 
             else:
-                results.append({'file': raw_annotation_file, 'status': 'error', 'count': result.get('message')})
+                # === 通用类型：批量 upsert ===
+                ids = []
+                documents = []
+                metadatas = []
 
-        except Exception as e:
-            results.append({'file': raw_annotation_file, 'status': 'error', 'count': str(e)})
+                for i, item in enumerate(items):
+                    base_id = item.get('id')
+                    if base_id:
+                        doc_id = f"{base_id}_{run_id}_{i}"
+                    else:
+                        doc_id = f"preview_{base_id}_{i}"
+                    content = item.get('content', '').strip()
 
-    if total_count > 0:
-        save_kb_metadata(kb_type, kb_name, total_count)
+                    if not content:
+                        # 兜底：自动拼接所有文本字段
+                        text_parts = []
+                        for k, v in item.items():
+                            if k in ('id',): continue
+                            if isinstance(v, str) and v.strip():
+                                text_parts.append(v.strip())
+                        content = '\n\n'.join(text_parts)
 
-    return jsonify({
-        'status': 'success',
-        'total_count': total_count,
-        'results': results
-    })
+                    if not content.strip():
+                        continue
+
+                    meta = {}
+                    for k, v in item.items():
+                        if k == 'id': continue
+                        if isinstance(v, (str, int, float, bool)):
+                            meta[k] = v
+                        elif v is not None:
+                            meta[k] = json.dumps(v, ensure_ascii=False)
+
+                    meta['source_file'] = src_name
+                    meta['source_type'] = 'file_import'
+
+                    ids.append(doc_id)
+                    documents.append(content)
+                    metadatas.append(meta)
+
+                if ids:
+                    col_info = rag_engine._get_or_create_collection(processing_type, kb_name)
+                    collection = col_info['collection']
+
+                    # 清空
+                    if not is_append:
+                        try:
+                            old_ids = collection.get(limit=999999)['ids']
+                            if old_ids:
+                                collection.delete(ids=old_ids)
+                        except Exception:
+                            pass
+
+                    # 批量入库
+                    batch_size = 500
+                    for i in range(0, len(ids), batch_size):
+                        end = min(i + batch_size, len(ids))
+                        collection.upsert(
+                            ids=ids[i:end],
+                            documents=documents[i:end],
+                            metadatas=metadatas[i:end]
+                        )
+
+                    result_info['status'] = 'success'
+                    result_info['count'] = len(ids)
+                else:
+                    result_info['status'] = 'warning'
+                    result_info['message'] = '没有有效数据'
+
+            file_results.append(result_info)
+
+        # 统一获取总数（add_cases 没有返回 total_count）
+        try:
+            col_info = rag_engine._get_or_create_collection(processing_type, kb_name)
+            total_count = col_info['collection'].count()
+        except Exception:
+            pass
+
+        # 更新 metadata.json
+        save_kb_metadata(processing_type, kb_name, total_count)
+
+        return jsonify({
+            "status": "success" if all_success else "partial_success",
+            "message": f"构建完成！库内总数: {total_count}",
+            "results": file_results,
+            "total_count": total_count
+        })
+
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return jsonify({"status": "error", "message": f"入库失败: {str(e)}"}), 500
 
 
 @bp.route('/api/rag/add_items', methods=['POST'])
@@ -6936,6 +6556,7 @@ def preview_file():
     def do_parse(target_path, model_type):
         # 调用解析逻辑
         preview_data = []
+        build_data = []
         
         if doc_type == 'rule': # 编码规则解析
             if target_path.endswith('.docx'):
@@ -6945,7 +6566,9 @@ def preview_file():
                     # 兜底
                     text = read_docx_text(target_path)
                     rules = smart_parse_doc(text, model_type, type='rule')
-
+                if rules:
+                    # 编码规则使用 Markdown 保存，避免拆成向量条目后只能按相似度取样。
+                    build_data = rules
                 # 格式化为前端预览
                 preview_data = rules
 
@@ -6955,6 +6578,9 @@ def preview_file():
                 if not issues:
                     text = read_docx_text(target_path)
                     issues = smart_parse_doc(text, model_type, type='issue')
+                if issues:
+                    build_data = format_issues_for_rag(issues)
+
                 preview_data = issues
 
         elif doc_type == 'align': # 对齐知识解析
@@ -6966,27 +6592,36 @@ def preview_file():
                     if "annotations" in data:
                         preview_data = [{"id": a.get("id"), "content": "历史对齐数据"} for a in data["annotations"][:10]]
 
-        elif doc_type == 'typical_case': # 典型案例解析
+            doc_text = read_docx_text(target_path)
+            raw_data = smart_parse_doc(doc_text, model_type, type='rule')
+            if raw_data:
+                build_data = format_rules_for_rag(raw_data)
+
+        elif doc_type == 'typical_case':  # 典型案例解析
             if target_path.endswith('.docx'):
                 doc = Document(target_path)
                 mode = detect_document_structure(doc)
                 print(f"=== 检测到文档结构模式: {mode} ===")
-                if  mode== 'standard':
-                    cases = parse_typical_cases(target_path, visio_dir='visio_files')
+                if mode == 'standard':
+                    cases = parse_typical_cases(target_path, visio_dir='visio_files', image_dir='image_files',
+                                                model_type=model_type)
                 else:
-                    cases = parse_typical_cases_new(target_path, visio_dir='visio_files')
+                    cases = parse_single_typical_case(target_path, visio_dir='visio_files', image_dir='image_files',
+                                                      model_type=model_type)
                 preview_data = cases
-                
-        elif doc_type == 'checklist': # 必查清单解析
+                build_data = cases
+
+        elif doc_type == 'checklist':  # 必查清单解析
             if target_path.endswith('.docx'):
                 keys = parse_check_lists(target_path)
                 if not keys:
                     text = read_docx_text(target_path)
                     keys = smart_parse_doc(text, model_type, type='issue')
                 preview_data = keys
-        
-        
-        return preview_data
+                if keys:
+                    build_data = format_cases_for_rag(keys)
+
+        return preview_data, build_data
 
     try:
         if use_server_file:
@@ -7000,8 +6635,9 @@ def preview_file():
                 return jsonify({"status": "error", "message": "文件不存在"})
 
             # 调用解析，单文件直接返回
-            preview_data = do_parse(target_path, model_type)
-            return jsonify({"status": "success", "data": preview_data})
+            preview_data, build_data = do_parse(target_path, model_type)
+            all_results = [preview_data]
+            build_result = [build_data]
 
         else:
             # 模式 B: 上传文件
@@ -7014,27 +6650,35 @@ def preview_file():
             os.makedirs(temp_dir, exist_ok=True)
             files = preprocess_files(request.files.getlist('file'))
             all_results = []
+            build_result = []
             for idx, file in enumerate(files):
                 if not file or file.filename == '':
                     continue
 
-                #filename = secure_filename(file.filename)
                 filename = file.filename
                 target_path = os.path.join(temp_dir, filename)
-                
+
                 file.save(target_path)
 
-                preview_data = do_parse(target_path, model_type)
+                preview_data, build_data = do_parse(target_path, model_type)
                 all_results.append({
                     "filename": file.filename,
                     "preview_data": preview_data
                 })
+                build_result.append(build_data)
 
-            return jsonify({
-                "status": "success",
-                "data": all_results,
-                "count": len(all_results)
-            })
+        task_id = str(uuid.uuid4())
+        redis_client.setex(
+            f'rag:preview:{task_id}',
+            PREVIEW_TTL,
+            json.dumps(all_results, ensure_ascii=False)
+        )
+        return jsonify({
+            "status": "success",
+            "data": all_results,
+            'task_id': task_id,
+            "count": len(all_results)
+        })
 
     except Exception as e:
         import traceback
@@ -7327,157 +6971,122 @@ def export_project_results():
 
         # 生成docx文件名
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        docx_filename = f"需求表格导出_{timestamp}.docx"
+        docx_filename = f"需求表格导出_{timestamp}({export_prompt}).docx"
         docx_path = os.path.join(temp_dir, docx_filename)
 
-        if template_path and os.path.exists(template_path):
-            data = get_alignments_by_project(project_id)
-            result = group_by_doc_filename(data)
-            new_result = []
-            for table_title, table_list in result.items():
-                if table_title == "no_doc":
-                    continue
-                table_title_dict = {}
-                table_title_dict["table_title"] = table_title
-                new_result.append(table_title_dict)
-                rows_list = []
-                table_title_dict["rows"] = rows_list
-                for table_conent in table_list:
-                    name = table_conent.get('name')
-                    file = table_conent.get('code_filename')
-                    start_line = table_conent.get('start_line')
-                    end_line = table_conent.get('end_line')
-                    content = table_conent.get('content')
-                    if file:
-                        func_list = get_func_name_for_export_project_results(project_path, project_id, file, start_line, end_line, content)
-                    else:
-                        func_list = ['not found']
-                    rows_list.append({
-                        "source": name,
-                        "func": ",".join(func_list),
-                    })
-            context = {
-                "doc_title": export_prompt,
-                "tables": new_result,
-            }
+        from tasks import export_result_task
+        task = export_result_task.delay(template_path, project_id, project_path, export_prompt, docx_path)
 
-            render_doc(context, template_path, docx_path)
-            logger.info(f"文档可以被导出：{docx_path}")
-            return send_file(
-                docx_path,
-                as_attachment=False,  # 配合前端自定义保存路径
-                download_name=docx_filename,
-                mimetype='application/vnd.openxmlformats-officedocument.wordprocessingml.document'
-            )
-        else:
-            # 使用excel格式导出（备用方案）
+        export_type = "result_requirement"
+        try:
+            db = get_db()
+            cursor = db.cursor()
+            cursor.execute("""
+                INSERT INTO export_tasks (task_id, project_id, user_id, export_type, filename, url)
+                VALUES (%s, %s, %s, %s, %s, %s)
+            """, (task.id, project_id, current_user.user_id, export_type, docx_filename, docx_path))
 
-            df = get_alignments_from_sqlite(project_id)
-
-            if df.empty:
-                return jsonify({"status": "warning", "message": "alignments表中暂无数据可导出"}), 200
-
-            # 4、处理数据
-            # 遍历行索引
-            total_num = 0
-            for idx in df.index:
-                doc_data = df.loc[idx, "docRanges"]
-                code_data = df.loc[idx, "codeRanges"]
-                doc_data = json.loads(doc_data)  # 从string转成list
-                code_data = json.loads(code_data)
-                total_num += 1
-                temp = []
-                for doc in doc_data:
-                    temp.append(doc['content'])
-                df.loc[idx, "docRanges"] = temp
-
-                temp = []
-                for code in code_data:
-                    temp.append(code['content'])
-                df.loc[idx, "codeRanges"] = temp
-
-            # 重命名列（可选，让Excel列名更友好）
-            df_renamed = df.rename(columns={
-                'name': '需求块名称',
-                'docRanges': '需求文档范围',
-                'codeRanges': '代码范围'
+            return jsonify({
+                'status': 'success',
+                'task_id': task.id,
+                'message': f'导出任务已创建',
             })
-            # 生成并写入文件
-            output = BytesIO()
-            writer = pd.ExcelWriter(output, engine='openpyxl')
-            df_renamed.to_excel(writer, sheet_name='对齐结果', index=False)
-            writer.close()
-            output.seek(0)  # 关键：重置文件指针
 
-            # 返回Excel文件流
-            return send_file(
-                output,
-                as_attachment=False,  # 配合前端自定义保存路径
-                download_name=f'对齐结果_${pd.Timestamp.now().strftime("%Y%m%d%H%M%S")}.xlsx',
-                mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-            )
+        except Exception as e:
+            task.revoke(terminate=True, signal='SIGTERM')
+            return jsonify({'status': 'error', 'message': str(e)})
+
+        # 弃用同步模式
+        # if template_path and os.path.exists(template_path):
+        #     data = get_alignments_by_project(project_id)
+        #     result = group_by_doc_filename(data)
+        #     new_result = []
+        #     for table_title, table_list in result.items():
+        #         if table_title == "no_doc":
+        #             continue
+        #         table_title_dict = {}
+        #         table_title_dict["table_title"] = table_title
+        #         new_result.append(table_title_dict)
+        #         rows_list = []
+        #         table_title_dict["rows"] = rows_list
+        #         for table_conent in table_list:
+        #             name = table_conent.get('name')
+        #             file = table_conent.get('code_filename')
+        #             start_line = table_conent.get('start_line')
+        #             end_line = table_conent.get('end_line')
+        #             content = table_conent.get('content')
+        #             if file:
+        #                 func_list = get_func_name_for_export_project_results(project_path, project_id, file, start_line, end_line, content)
+        #             else:
+        #                 func_list = []
+        #             rows_list.append({
+        #                 "source": name,
+        #                 "func": ",".join(func_list),
+        #             })
+        #     context = {
+        #         "doc_title": export_prompt,
+        #         "tables": new_result,
+        #     }
+        #
+        #     render_doc(context, template_path, docx_path)
+        #     logger.info(f"文档可以被导出：{docx_path}")
+        #     return send_file(
+        #         docx_path,
+        #         as_attachment=False,  # 配合前端自定义保存路径
+        #         download_name=docx_filename,
+        #         mimetype='application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+        #     )
+        # else:
+        #     # 使用excel格式导出（备用方案）
+        #
+        #     df = get_alignments_from_sqlite(project_id)
+        #
+        #     if df.empty:
+        #         return jsonify({"status": "warning", "message": "alignments表中暂无数据可导出"}), 200
+        #
+        #     # 4、处理数据
+        #     # 遍历行索引
+        #     total_num = 0
+        #     for idx in df.index:
+        #         doc_data = df.loc[idx, "docRanges"]
+        #         code_data = df.loc[idx, "codeRanges"]
+        #         doc_data = json.loads(doc_data)  # 从string转成list
+        #         code_data = json.loads(code_data)
+        #         total_num += 1
+        #         temp = []
+        #         for doc in doc_data:
+        #             temp.append(doc['content'])
+        #         df.loc[idx, "docRanges"] = temp
+        #
+        #         temp = []
+        #         for code in code_data:
+        #             temp.append(code['content'])
+        #         df.loc[idx, "codeRanges"] = temp
+        #
+        #     # 重命名列（可选，让Excel列名更友好）
+        #     df_renamed = df.rename(columns={
+        #         'name': '需求块名称',
+        #         'docRanges': '需求文档范围',
+        #         'codeRanges': '代码范围'
+        #     })
+        #     # 生成并写入文件
+        #     output = BytesIO()
+        #     writer = pd.ExcelWriter(output, engine='openpyxl')
+        #     df_renamed.to_excel(writer, sheet_name='对齐结果', index=False)
+        #     writer.close()
+        #     output.seek(0)  # 关键：重置文件指针
+        #
+        #     # 返回Excel文件流
+        #     return send_file(
+        #         output,
+        #         as_attachment=False,  # 配合前端自定义保存路径
+        #         download_name=f'对齐结果_${pd.Timestamp.now().strftime("%Y%m%d%H%M%S")}.xlsx',
+        #         mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+        #     )
+
     except BaseException as e:
         logger.info(traceback.format_exc())
-        logger.info(f"导出结果失败：{e}")
-        return jsonify({"status": "error", "message": f"导出失败: {str(e)}"}), 500
-
-# 结果导出专用 根据详情视图功能获取函数入口信息
-def get_func_name_for_export_project_results(project_path, project_id, file, start_line, end_line, content):
-    max_depth = max(1, min(_safe_int(3), 8))
-
-    resolved_project_id = resolve_project_id(project_path, project_id)
-    function_id = resolve_code_block_to_function(
-        project_path,
-        resolved_project_id,
-        file,
-        start_line,
-        end_line,
-    )
-
-    if not function_id:
-        return ["not found"]
-
-    preview = query_function_graph(
-        project_path,
-        function_id,
-        max_depth=max_depth,
-        direction="both",
-    )
-    mermaid_code = preview.get('mermaid_code')
-    # # 调用图中的入口函数
-    func_name = preview['center_function'].get('name')
-
-    # 解析后的所有函数
-    parse_func_list = []
-    for item in content:
-        tmp_content = item.get('content')
-        tmp_filename = item.get('filename')
-        language = Path(tmp_filename).suffix
-        parse_func_list.extend(extract_names_by_language(tmp_content, language))
-
-    func_list = []
-
-    # 没有关系图
-    if not func_name:
-        func_list = list(dict.fromkeys(parse_func_list))
-        return func_list if func_list else ["not found"]
-
-    # 解析后的函数为空
-    if not parse_func_list:
-        return [func_name]
-
-    result1 = check_node_level(mermaid_code, func_name, -1)
-    result2 = check_node_level(mermaid_code, func_name, 1)
-    # 如果 func_name 是 parse_func_list 中第一个元素的，且 func_name 是 init_func_list 的最后一个元素  （并列关系）
-    if func_name == parse_func_list[0] and result1:
-        func_list = list(dict.fromkeys(parse_func_list))
-    # 如果 func_name 是 parse_func_list 中第一个元素的，且 func_name 是 init_func_list 的第一个元素 （包含关系）
-    elif func_name == parse_func_list[0] and result2:
-        func_list = [parse_func_list[0]]
-    else:
-        func_list = get_elements_until_same(parse_func_list)
-
-    return func_list
+        return jsonify({"status": "error", "message": f"导出失败: {str(e)}"})
 
 
 # ========== 将生成的临时word文件删除 ==========

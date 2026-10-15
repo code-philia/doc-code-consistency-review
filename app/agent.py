@@ -49,11 +49,11 @@ API_KEY = os.environ.get("API_KEY", "0")
 # MODEL_NAME = "Qwen3.5-35B"
 
 API_BASE_URL = os.environ.get("API_BASE_URL", "http://10.123.0.196:1025/v1")
-MODEL_NAME = "qwen3.6-27b"
+MODEL_NAME = "qwen3.8-27b"
 
 MAX_TOKENS = 262144
 EXTRA = 500
-MODEL_PATH = '/data02/models/Qwen3.6-27B'
+MODEL_PATH = '/data02/models/Qwen3.8-27B'
 
 MAX_REQ = 3 # 最大重复次数
 
@@ -180,8 +180,6 @@ def _extract_message_text(message) -> str:
     return ""
 
 
-   
-
 def count_local_model_tokens(messages, model_path=MODEL_PATH):
     # 直接加载模型所在的本地路径
     tokenizer = AutoTokenizer.from_pretrained(
@@ -196,7 +194,43 @@ def count_local_model_tokens(messages, model_path=MODEL_PATH):
     )
     return len(encoded)
         
-    
+
+def count_multimodal_tokens(messages):
+    """
+    专门用于带图片的多模态 message 估算。
+    只处理 content 为 list 的多模态消息，纯文本消息请用其他函数。
+    图片按张数固定估算，每张 1000 token。
+    """
+    IMAGE_TOKEN_COST = 1000  # 每张图片估算的 token 数，随便调
+
+    text_messages = []
+    image_count = 0
+
+    for msg in messages:
+        role = msg.get("role", "user")
+        content = msg.get("content", "")
+
+        # 只处理多模态 list 格式
+        if isinstance(content, list):
+            texts = []
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                ptype = part.get("type")
+                if ptype == "text":
+                    texts.append(part.get("text", ""))
+                elif ptype in ("image", "image_url", "input_image") or "image_url" in part:
+                    image_count += 1
+            text_messages.append({"role": role, "content": " ".join(texts)})
+
+    # 文本 token 复用你原来的函数
+    text_tokens = count_local_model_tokens(text_messages)
+    # 图片 token 简单估算
+    image_tokens = image_count * IMAGE_TOKEN_COST
+
+    return text_tokens + image_tokens
+
+
 def query_llm(message, model_type=MODEL_NAME, history=None, temperature=0.1, top_p=0.9, max_tokens=MAX_TOKENS, system_prompt=None):
     from .func_utils import get_model_data
     model_data = get_model_data(model_type)
@@ -223,16 +257,30 @@ def query_llm(message, model_type=MODEL_NAME, history=None, temperature=0.1, top
                 "role": role,
                 "content": str(turn.get("content", ""))
             })
-
-    messages.append({"role": "user", "content": str(message)})
+    
+    current_limit = MAX_TOKENS
+    if model_type == 'modelB':
+        current_limit = 131072
     
     try:
-        token_num = count_local_model_tokens(messages)
-        #print(f"检测到的token数: {token_num}")
-        max_tokens =  MAX_TOKENS - token_num - EXTRA
+        if isinstance(message, list):
+            messages.append({"role": "user", "content": message})
+            token_num = count_multimodal_tokens(messages)
+        else:
+            messages.append({"role": "user", "content": str(message)})
+            token_num = count_local_model_tokens(messages)
+        # print(f"检测到的token数: {token_num}")
+        max_tokens = current_limit - token_num - EXTRA
     except Exception:
-        #print(f"无法计算token数，直接估算")
-        max_tokens =  MAX_TOKENS - 5000 - EXTRA
+        max_tokens = current_limit - 5000 - EXTRA
+
+    # try:
+    #     #print(f"检测到的token数: {token_num}")
+    #     token_num = count_local_model_tokens(messages)
+    #     max_tokens = MAX_TOKENS - token_num - EXTRA
+    # except Exception:
+    #     #print(f"无法计算token数，直接估算")
+    #     max_tokens = MAX_TOKENS - 5000 - EXTRA
 
     resp = client.chat.completions.create(
         model=model_name,
@@ -2070,7 +2118,53 @@ def smart_parse_doc(text, model_type, type='rule'):
     except Exception as e:
         print(f"[Agent] Smart parse failed: {e}")
         return []
-        
+
+
+def md_image_pipeline_parse(md_path, model_type):
+    """
+    md_path: md文件路径，用于读写图片信息；
+    model_type: 模型，用于调用大模型
+    """
+    try:
+        # 导入
+        from .md_image_pipeline import get_image_paths, build_batch_content_list,\
+            parse_batch_reply, write_content_to_md, replace_image_with_content
+
+        # 读取
+        image_data = get_image_paths(md_path)
+
+        # 判空，跳过
+        if not image_data:
+            print("上传文档中不包含图片，不需要转换图片内容。")
+            return
+
+        # 数据处理
+        image_content_data = build_batch_content_list(image_data)
+
+        # 判空，跳过
+        if not image_content_data:
+            print(f"全部的 图片转 content_list 失败")
+            return
+
+        # 调用
+        response = query_llm(message=image_content_data, model_type=model_type)
+
+        # 解析
+        parse_data = parse_batch_reply(response.content, image_data)
+
+        # 判空，跳过
+        if not parse_data:
+            print(f"解析大模型输出内容为空")
+            return
+
+        # 写入
+        # write_content_to_md(md_path, parse_data)
+        replace_image_with_content(md_path, parse_data)
+
+    except BaseException as e:
+        print(f"上传文件中的图片转换失败: {e}")
+
+
 if __name__ == '__main__':
     message = "你好，简单介绍你自己。"
     response = query_llm(message)
