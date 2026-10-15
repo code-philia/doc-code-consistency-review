@@ -860,7 +860,7 @@ const app = createApp({
                 ElMessage.error("删除确认失败: " + error.message);
                 return;
             }
-            const tmpSelectedDocFile = selectedDocFile.value
+            // const tmpSelectedDocFile = selectedDocFile.value
             try {
                 const response = await axios.get(`/project/file-remove?path=${encodeURIComponent(projectPath.value)}&filename=${encodeURIComponent(path)}&type=${fileType}&node_type=${nodeType}`);
                 if (response.data.status !== 'success') {
@@ -896,7 +896,7 @@ const app = createApp({
                 } else {
                     await loadAndRenderCodeBlocks(true);
                 }
-                removealldocRange(tmpSelectedDocFile)
+                removealldocRange(fileName)
 
                 ElMessage.success(`${isDirectory ? '目录' : '文件'} "${fileName}" 删除成功`);
             } catch (error) {
@@ -1465,11 +1465,134 @@ const app = createApp({
             }
             return null;
         };
-        
-        
+
+        // ***********新的结果导出改成异步***********
+        //轮询配置
+        const EXPORT_POLL_INTERVAL = 2000;      //轮询间隔 2s
+		const EXPORT_POLL_MAX_COUNT = 60*100;   //最大轮询此时，防超时
+
+		const exportPollTimer = ref(null);
+		const exportPollCount = ref(0);
+
+		const startExporPolling = (taskId) => {
+		    if (exportPollTimer.value) return;
+
+		    exportPollCount.value = 0
+
+		    exportPollTimer.value = setInterval(async () => {
+		        exportPollCount.value++
+		        // if (exportPollCount.value >= EXPORT_POLL_MAX_COUNT) {
+		        //     stopExportPolling()
+                //     ElMessage.error('导出任务超时')
+                //     return
+                // }
+
+		        try {
+		            const response = await axios.get('/project/export-tasks', {
+		                params: { project_id: getProjectId(), is_result: 1}
+                    })
+
+                    if (response.data.status !== 'success') return
+
+                    const tasks = response.data.data || []
+
+                    const task = taskId
+                        ? tasks.find(t => t.task_id === taskId)
+                        : tasks[tasks.length - 1]
+
+                    if (!task) return
+
+                    if (task.status === 'success') {
+                        stopExportPolling()
+                        ElMessage.success('导出成功， 正在下载文件')
+                        handleDownload(task.filename, { is_result: 1 })
+                        return
+                    }
+
+                    if (task.status === 'failure') {
+                        stopExportPolling()
+                        ElMessage.error('导出失败： ' + (task.error_msg || '未知错误'))
+                        return
+                    }
+                } catch (error) {
+                    ElMessageBox.alert('网络发生波动，请重新发起任务!', '提示', {
+                            confirmButtonText: '知道了',
+                            type: 'error'
+                    });
+		        }
+            }, EXPORT_POLL_INTERVAL)
+        };
+
+        const stopExportPolling = () => {
+		    if (exportPollTimer.value) {
+		        clearInterval(exportPollTimer.value)
+                exportPollTimer.value = null
+            }
+        };
+
+        const exportConfirmedAlignments = async () => {
+            if (!projectPath.value) {
+                ElMessage.warning('请先选择项目路径！');
+                return;
+            }
+
+            try {
+                const urlParams = new URLSearchParams(window.location.search)
+                const projectId = urlParams.get('project_id')
+                const secretLevel =  urlParams.get('secretLevel')
+
+                const response = await axios({
+                  method: 'GET',
+                  url: `/project/export?path=${encodeURIComponent(projectPath.value)}&project_id=${projectId}&secret_level=${secretLevel}`,
+                })
+
+                if (response.data.status !== 'success') {
+                    ElMessage.error(response.data.message || '导出任务创建失败')
+                    return
+                }
+
+                const taskId = response.data.task_id
+                            || response.data.data?.task.id
+                            || null
+
+                ElMessage.success('导出任务已创建， 正在生成文件...')
+                startExporPolling(taskId)
+
+            } catch (error) {
+                console.error('导出流程失败： ', error)
+                ElMessage.error(`导出失败：${error.response?.message || error.message}`)
+            }
+        };
+
+        const exportResults = async () => {
+		  try {
+			// 1. 弹出确认框
+			await ElMessageBox.confirm(
+			  '确定要导出结果吗？',
+			  '导出确认',
+			  {
+				confirmButtonText: '确定',
+				cancelButtonText: '取消',
+				type: 'info'
+			  }
+			)
+
+			// 2. 创建导出任务并自动轮询下载（文件由服务器异步生成）
+			await exportConfirmedAlignments()
+
+		  } catch (error) {
+			if (error !== 'cancel') {
+			  ElMessage.error('导出取消或失败：' + error.message)
+			} else {
+			  ElMessage.info('已取消导出')
+			}
+		  }
+		};
+
+        // 以下两个函数exportResults_old，exportConfirmedAlignments_old弃用，改成上面异步结构
         // 导出结果功能
 		// 接口已改为从SQLite读取数据
-		const exportResults = async () => {
+		const exportResults_old = async () => {
 		  try {
 			// 1. 弹出确认框（参考 confirmExport 的确认逻辑）
 			await ElMessageBox.confirm(
@@ -1501,9 +1624,8 @@ const app = createApp({
 			}
 		  }
 		};
-		
 
-		const exportConfirmedAlignments = async () => {
+		const exportConfirmedAlignments_old = async () => {
 		  if (!projectPath.value) {
 			ElMessage.warning('请先选择项目路径！');
 			return;
@@ -2394,7 +2516,7 @@ const app = createApp({
                         await clearReviewTaskState()
                         await fetchIssues()
 
-                        await refreshAlignmentReq2code()
+                        await refreshAlignmentReq2code();
 
                         ElMessageBox.alert('审查完成!', '提示', {
                         confirmButtonText: '知道了',
@@ -2412,7 +2534,7 @@ const app = createApp({
                         await clearReviewTaskState()
                         await fetchIssues()
 
-                        await refreshAlignmentReq2code()
+                        await refreshAlignmentReq2code();
 
                         ElMessageBox.alert('审查失败!', '提示', {
                         confirmButtonText: '知道了',
@@ -2588,7 +2710,7 @@ const app = createApp({
                 console.error('自动审查过程中出现错误:', error);
                 ElMessage.error(`自动审查失败: ${error.message}`);
             } finally {
-                await refreshAlignmentReq2code()
+                await refreshAlignmentReq2code();
 //                isAutoReviewing.value = false;
 //                reviewProgress.value = { current: 0, total: 0 };
                 // 停止进度显示
@@ -3492,7 +3614,7 @@ const app = createApp({
           selectionModeTmp.value = 'manual-alignment';
           dialogParseDocMethodVisible.value = true;
         };
-
+        
         const chooseManualAlignmentFile = (manualParseDocMethod = 'default') => {
           const input = document.createElement('input');
           input.type = 'file';
@@ -4003,40 +4125,50 @@ const app = createApp({
             }
         }
 
+        const splitDialogVisible = ref(false);
+        const splitLoading = ref(false);
+
         const startAutoMarkdownSplit = async () => {
             if (projectFiles.value.doc_files.length === 0) {
                 ElMessage.warning('请先添加需求文档');
                 return;
             }
-            
-            // 显示确认对话框
-            try {
-                await ElMessageBox.confirm(
-                    '自动分解将替换当前需求块，并重建需求块对应的初始化对齐关系；不会清空代码块或其他对齐关系。是否继续？',
-                    '确认自动分解',
-                    {
-                        confirmButtonText: '确定分解',
-                        cancelButtonText: '取消',
-                        type: 'warning',
-                        confirmButtonClass: 'el-button--danger'
-                    }
-                );
-            } catch {
-                return;
-            }
-            
+            splitDialogVisible.value = true;
+
+        }
+
+        const handleSplit = async (mode) => {
+            if (splitLoading.value) return;
+            splitLoading.value = true;
+
             try {
                 const urlParams = new URLSearchParams(window.location.search);
                 const projectId = urlParams.get('project_id');
+
+                // 根据用户选择类型决定要不要清空数据
+                if (mode === 'clear') {
+                    await axios.post('/api/clear-project-results', {
+                        projectPath: projectPath.value,
+                        project_id: projectId
+                    });
+
+                    // 刷新界面状态
+                    await fetchAlignments();
+                    await fetchIssues();
+                }
+
                 const response = await axios.post('api/auto-markdown-split',{
                     projectPath: projectPath.value,
                     project_id: projectId
                 });
+
                 if(response.data.status==='success'){
                     ElMessage.success('自动分解完成！');
                     await loadAndRenderDocBlocks();
                     await fetchAlignments();
                     await fetchAllAlignments();
+                    await fetchAlignmentSidebarPage();
+                    splitDialogVisible.value = false;
                 }
                 else{
                     ElMessage.error(`自动分解失败: ${response.data.message}`);
@@ -4045,6 +4177,8 @@ const app = createApp({
             } catch (error) {
                 console.error('自动分解过程中出现错误:', error);
                 ElMessage.error(`自动分解失败: ${error.message}`);
+            } finally {
+                splitLoading.value = false;
             }
         }
 
@@ -4094,24 +4228,26 @@ const app = createApp({
         }
 
 
-        const startAutoCodeSplit = async () => {
+        const startAutoCodeSplit = async (isOneClick = true) => {
             if (projectFiles.value.code_files.length === 0) {
                 ElMessage.warning('请先添加代码文件');
                 return;
             }
-            try {
-                await ElMessageBox.confirm(
-                    '代码分解将替换当前代码块并重建调用图；不会清空需求块或已有对齐关系。是否继续？',
-                    '确认代码分解',
-                    {
-                        confirmButtonText: '确定分解',
-                        cancelButtonText: '取消',
-                        type: 'warning',
-                        confirmButtonClass: 'el-button--danger'
-                    }
-                );
-            } catch {
-                return;
+            if (isOneClick) {
+                try {
+                    await ElMessageBox.confirm(
+                        '代码分解将替换当前代码块并重建调用图；不会清空需求块或已有对齐关系。是否继续？',
+                        '确认代码分解',
+                        {
+                            confirmButtonText: '确定分解',
+                            cancelButtonText: '取消',
+                            type: 'warning',
+                            confirmButtonClass: 'el-button--danger'
+                        }
+                    );
+                } catch {
+                    return;
+                }
             }
             try {
                 const response = await axios.post('/api/code-decomposition', {
@@ -4469,6 +4605,7 @@ const app = createApp({
         }
 
 
+        const progressPolling = ref(false);
         // 查询进度
         const getProgress = async () => {
             if (!AlignTaskId.value) {
@@ -4489,9 +4626,18 @@ const app = createApp({
                 await clearTaskState()
                 return
             }
+
+            if (progressPolling.value) return;
+            progressPolling.value = true;
+
+            const taskIdAtStart = AlignTaskId.value;
+
             try {
                 const response = await axios.get(`/get-progress/${AlignTaskId.value}`);
                 if (response.data.code !== 0) return;
+
+                if (AlignTaskId.value !== taskIdAtStart) return;
+                if (!pollingTimer.value) return;
 
                 const current = response.data.meta?.current || 0
                 const name = response.data.meta?.name || 'Unknown'
@@ -4556,6 +4702,8 @@ const app = createApp({
 //                errorCount.value++
 
 //                ElMessage.warning(`查询进度失败: ${error.message}`);
+            } finally {
+                progressPolling.value = false;
             }
         }
 
@@ -4599,7 +4747,9 @@ const app = createApp({
                     requirements: requirements,
                     abstract_length: projectFiles.value.code_files.length,
                     y_align: y_align,
-                    all_align: all_align
+                    all_align: all_align,
+                    expand_call_graph: alignExpandCallGraph.value,
+                    call_graph_depth: alignCallGraphDepth.value
                 });
 
 //                const codeFileAbstract = abstractResponse.data.status === 'success' ? abstractResponse.data.data : {};
@@ -4943,7 +5093,7 @@ const app = createApp({
             return true;
         };
         
-        const createAlignment = async () => {
+        const createAlignment = async (autoAddHeadFileState) => {
             const id = generateUUIDLike();
 
             if (!currentSelection.value) {
@@ -5043,7 +5193,7 @@ const app = createApp({
                 const urlParams = new URLSearchParams(window.location.search);
                 const projectId = urlParams.get('project_id');
                 await axios.post(
-                    `/project/alignments?path=${encodeURIComponent(projectPath.value)}&project_id=${projectId}`,
+                    `/project/alignments?path=${encodeURIComponent(projectPath.value)}&project_id=${projectId}&state=${autoAddHeadFileState}`,
                     newAlignment
                 );
 
@@ -6551,7 +6701,7 @@ const app = createApp({
         };
         
         // 添加到现有对齐关系
-        const addToAlignment = async (alignment) => {
+        const addToAlignment = async (alignment, autoAddHeadFileState) => {
             if (!currentSelection.value || !alignment) return;
 
             if (currentSelection.value.type === 'code') {
@@ -6584,7 +6734,7 @@ const app = createApp({
                 const urlParams = new URLSearchParams(window.location.search);
                 const projectId = urlParams.get('project_id');
                 await axios.post(
-                    `/project/alignments?path=${encodeURIComponent(projectPath.value)}&file=${encodeURIComponent(selectedDocFile.value)}&kind=doc&project_id=${projectId}`,
+                    `/project/alignments?path=${encodeURIComponent(projectPath.value)}&file=${encodeURIComponent(selectedDocFile.value)}&kind=doc&project_id=${projectId}&state=${autoAddHeadFileState}`,
                     alignment
                 );
                 
@@ -6657,7 +6807,7 @@ const app = createApp({
             }
         };
 
-        const addToSelectedExistingAlignment = async () => {
+        const addToSelectedExistingAlignment = async (autoAddHeadFileState) => {
             if (!selectedExistingAlignmentId.value) {
                 ElMessage.warning('请选择要添加到的对齐关系');
                 return;
@@ -6689,9 +6839,8 @@ const app = createApp({
                 ElMessage.error('添加到已有对齐关系前保存块失败: ' + (err.response?.data?.message || err.message));
                 return;
             }
-
             if (currentSelection.value?.type === 'code') {
-                await addToAlignment(alignment);
+                await addToAlignment(alignment, autoAddHeadFileState);
                 return;
             }
 
@@ -6699,13 +6848,14 @@ const app = createApp({
         };
         
         const submitManualAction = async () => {
+            const autoAddHeadFileState = autoAddHeadFile.value
             const selectionType = currentSelection.value?.type === 'code' ? 'code' : 'doc';
             if (manualActionTab.value === 'existing') {
-                await addToSelectedExistingAlignment();
+                await addToSelectedExistingAlignment(autoAddHeadFileState);
                 return;
             }
             if (manualActionTab.value === 'createAlignment') {
-                await createAlignment();
+                await createAlignment(autoAddHeadFileState);
                 return;
             }
             if (manualActionTab.value === 'createBlock') {
@@ -6806,12 +6956,17 @@ const app = createApp({
         };
 
         // 下载文件
-        const handleDownload = (filename) => {
+        const handleDownload = (filename, params = {}) => {
             if (!filename) {
                 ElMessage.warning('文件不存在')
                 return
             }
-            const downloadUrl = `/project/download-file/${filename}`;
+
+            const query = new URLSearchParams(params).toString();
+            const downloadUrl = query
+                ? `/project/download-file/${filename}?${query}`
+                : `/project/download-file/${filename}`;
+            // const downloadUrl = `/project/download-file/${filename}`;
             const link = document.createElement('a');
             link.href = downloadUrl;
             link.download = filename;
@@ -6965,12 +7120,26 @@ const app = createApp({
 
         const toggleIssueSelection = (issue) => {
             const newSet = new Set(selectedIssueIds.value);
+
             if (newSet.has(issue.id)) {
                 newSet.delete(issue.id);
             } else {
                 newSet.add(issue.id);
             }
             selectedIssueIds.value = newSet;
+
+            if (newSet.size === 1) {
+                // 单选
+                const targetId = Array.from(newSet)[0];
+                const targetIssue = issues.value.find(item => String(item.id) === String(targetId));
+
+                if (targetIssue) {
+                    selectedIssue.value = targetIssue;
+                }
+            } else {
+                // 多选 置空
+                selectedIssue.value = null;
+            }
         };
 
         const selectAllIssues = () => {
@@ -6981,6 +7150,7 @@ const app = createApp({
             }
         };
 
+        // // 弃用，同步勾选框
         const selectIssue = (issue) => {
             selectedIssue.value = issue;
             // 切换多选状态
@@ -7155,9 +7325,9 @@ const app = createApp({
             }
         };
 
-        // 删除选中的问题单
+        // 删除选中的问题单 可多选批量删除
         const deleteSelectedIssue = async () => {
-            if (!selectedIssue.value) {
+            if (!selectedIssue.value && (!selectedIssueIds.value || selectedIssueIds.value.size === 0)) {
                 ElMessage.warning('请先选择一个问题单。');
                 return;
             }
@@ -7165,13 +7335,36 @@ const app = createApp({
             try {
                 const urlParams = new URLSearchParams(window.location.search);
                 const projectId = urlParams.get('project_id');
-                const response = await axios.delete(
-                    `/project/issues/${selectedIssue.value.id}?path=${encodeURIComponent(projectPath.value)}&project_id=${projectId}`
-                );
-
+                let response;
+                // 判断是之前逻辑selectedIssue 还是新的逻辑selectedIssueIds
+                if (selectedIssueIds.value) {
+                    response = await axios.delete(
+                        `/project/issues/all?path=${encodeURIComponent(projectPath.value)}&project_id=${projectId}`, {
+                            data: {ids: Array.from(selectedIssueIds.value)}
+                    });
+                } else {
+                    response = await axios.delete(
+                        `/project/issues/${selectedIssue.value.id}?path=${encodeURIComponent(projectPath.value)}&project_id=${projectId}`
+                    );
+                }
                 if (response.data.status === 'success') {
-                    const idx = issues.value.findIndex(i => i.id === selectedIssue.value.id);
-                    if (idx > -1) issues.value.splice(idx, 1);
+                    // 刷新页面数据
+                    // const deletedIds = new Set();
+                    //
+                    // if (selectedIssueIds.value && selectedIssueIds.value.size > 0) {
+                    //     selectedIssueIds.value.forEach(id => deletedIds.add(String(id)));
+                    // }
+                    //
+                    // if (selectedIssue.value && selectedIssue.value.id) {
+                    //     deletedIds.add(String(selectedIssue.value.id));
+                    // }
+                    //
+                    // const deletedCount = deletedIds.size
+                    // issues.value = issues.value.filter(item => !deletedIds.has(String(item.id)));
+                    // issueTotal.value = Math.max(0, issueTotal.value - deletedCount)
+
+                    await fetchIssues()
+
                     selectedIssue.value = null;
                     selectedIssueIds.value = new Set();
                 } else {
@@ -7240,6 +7433,8 @@ const app = createApp({
         const openAlignmentDirectionDialog = (mode) => {
             alignmentDirectionMode.value = mode;
             showAlignmentDirectionDialog.value = true;
+            alignExpandCallGraph.value = false;
+            alignCallGraphDepth.value = 1;
         };
 
         const toggleAutoAlignment = async () => {
@@ -7579,7 +7774,7 @@ const app = createApp({
                     ElMessage.error(`重新审查失败: ${error.message}`);
                 }
             }finally {
-                await refreshAlignmentReq2code()
+                await refreshAlignmentReq2code();
             }
         };
 
@@ -7734,36 +7929,36 @@ const app = createApp({
             }
         };
 
-        const restartSelectedAlignmentFromContextMenu = async () => {
-            const alignment = contextMenu.value.selectedAlignment;
-            if (!alignment) return;
-            try {
-                await ElMessageBox.confirm(
-                    `确定要重新对齐 "${alignment.name}" 吗？这会先清空目标侧块与审查结果，再按当前方向重新对齐。`,
-                    '重新对齐',
-                    {
-                        confirmButtonText: '确定',
-                        cancelButtonText: '取消',
-                        type: 'warning'
-                    }
-                );
-                const clearedAlignmentData = await requestClearAlignmentTarget(alignment.id);
-                hideContextMenu();
-                await performSingleAlignment(
-                    {
-                        ...alignment,
-                        ...(clearedAlignmentData || {}),
-                        isReviewed: false,
-                        reviewThoughts: ''
-                    },
-                    getAlignmentDirectionByType(alignment),
-                    ''
-                );
-            } catch (error) {
-                if (error === 'cancel' || error === 'close') return;
-                ElMessage.error(`重新对齐失败: ${error.message}`);
-            }
-        };
+//        const restartSelectedAlignmentFromContextMenu = async () => {
+//            const alignment = contextMenu.value.selectedAlignment;
+//            if (!alignment) return;
+//            try {
+//                await ElMessageBox.confirm(
+//                    `确定要重新对齐 "${alignment.name}" 吗？这会先清空目标侧块与审查结果，再按当前方向重新对齐。`,
+//                    '重新对齐',
+//                    {
+//                        confirmButtonText: '确定',
+//                        cancelButtonText: '取消',
+//                        type: 'warning'
+//                    }
+//                );
+//                const clearedAlignmentData = await requestClearAlignmentTarget(alignment.id);
+//                hideContextMenu();
+//                await performSingleAlignment(
+//                    {
+//                        ...alignment,
+//                        ...(clearedAlignmentData || {}),
+//                        isReviewed: false,
+//                        reviewThoughts: ''
+//                    },
+//                    getAlignmentDirectionByType(alignment),
+//                    ''
+//                );
+//            } catch (error) {
+//                if (error === 'cancel' || error === 'close') return;
+//                ElMessage.error(`重新对齐失败: ${error.message}`);
+//            }
+//        };
 
 
         const renameAlignment = async () => {
@@ -7950,6 +8145,7 @@ const app = createApp({
              pollingTimerReverse.value = null
          }
          uploadTasks.value.forEach(t => t.timer && clearInterval(t.timer))
+         clearInterval(alignmentTaskState.pollTimer)
         })
 
         // 从后端加载
@@ -8156,6 +8352,8 @@ const app = createApp({
         async function PromptAlignment() {
           // 1. 先弹出提示词设置对话框
           showAlignPromptDialog.value = true
+          alignExpandCallGraph.value = false;
+          alignCallGraphDepth.value = 1;
           // 2. 加载默认提示词
           //await loadDefaultAlignPrompt()
         }
@@ -8211,6 +8409,24 @@ const app = createApp({
             });
         };
 
+        // 对齐任务状态（异步改造新增），两个方向各自独立
+        const alignmentTaskState = reactive({
+          'doc-to-code': { isRunning: false },
+          'code-to-doc': { isRunning: false },
+          'review': { isRunning: false },
+          pollTimer: null,
+        })
+        const runningAlignments = reactive(new Set())      // 执行中 → 转圈（必须用 reactive 包 Set，ref 感知不到 add/delete）
+        const consumedFailedTasks = reactive(new Set())    // 已消费（不再计入）的失败任务 taskId，防止重复计数
+        const prevTasks = {                                // 上一轮轮询各方向的任务列表，用于发现"刚结束"的任务
+          'doc-to-code': [],
+          'code-to-doc': [],
+          'review': [],
+        }
+        // 本轮轮询的汇总计数，全部结束时统一弹窗
+        const roundResults = reactive({ succeededCount: 0, failedCount: 0 })
+
+
         // 执行单独对齐
         const performSingleAlignment = async (alignment, direction, userPrompt) => {
             try {
@@ -8233,6 +8449,7 @@ const app = createApp({
                     isReviewed: false,
                     reviewThoughts: ''
                 };
+                let alignResponse
                 // 需求-代码方向
                 if (direction === 'doc-to-code') {
                     //console.log("用户输入的提示词是：", userPrompt)
@@ -8247,56 +8464,44 @@ const app = createApp({
                     const codeFileAbstract = abstractResponse.data.status === 'success' ? abstractResponse.data.data : {};
                     
                     // 1. 调用后端对齐接口
-                    const alignResponse = await axios.post('/api/align-requirement-to-project-addprompt', {
+                    alignResponse = await axios.post('/api/align-requirement-to-project-addprompt', {
                         docRanges: updatedAlignment.docRanges || [],
                         codeRanges: updatedAlignment.codeRanges || [],
+                        align_id: updatedAlignment.id,
+                        new_alignment: updatedAlignment,
                         codeFileAbstract: codeFileAbstract,
                         projectPath: projectPath.value,
                         userInputPrompt: userPrompt,  //增加用户的输入作为提示词
-                        project_id: projectId
+                        project_id: projectId,
+                        expand_call_graph: alignExpandCallGraph.value,
+                        call_graph_depth: alignCallGraphDepth.value
                     });
-                    
-                    /* const alignResponse = await axios.post('/api/align-requirement-to-project', {
-                        docRanges: updatedAlignment.docRanges || [],
-                        projectPath: projectPath.value
-                    }); */
-                    
-                    
-                    if (!alignResponse.data || alignResponse.data.status !== 'success') {
-                        throw new Error(alignResponse.data?.message || '需求 → 代码 对齐失败');
-                    }
-                    updatedAlignment.codeRanges = alignResponse.data.codeRanges || [];
+
                 }
                 // 代码-需求方向
                 else {
                     //console.log("用户输入的提示词是：", userPrompt)
-                    const alignResponse = await axios.post('/api/align-code-to-requirement-addprompt', {
+                    alignResponse = await axios.post('/api/align-code-to-requirement-addprompt', {
                         codeRanges: updatedAlignment.codeRanges || [],
+                        align_id: updatedAlignment.id,
+                        new_alignment: updatedAlignment,
                         projectPath: projectPath.value,
                         userInputPrompt: userPrompt,  //增加用户的输入作为提示词
                         project_id: projectId,
                         docRanges: updatedAlignment.docRanges || [],
                     });
-                    if (!alignResponse.data || alignResponse.data.status !== 'success') {
-                        throw new Error(alignResponse.data?.message || '代码 → 需求 对齐失败');
-                    }
-                    updatedAlignment.docRanges = alignResponse.data.docRanges || [];
+
                 }
-                //urlParams = new URLSearchParams(window.location.search);
-                //project_Id = urlParams.get('project_id');
-                // 状态改为已对齐
-                updatedAlignment.is_alignment = 1
-                await axios.post(`/project/alignments?path=${encodeURIComponent(projectPath.value)}&project_id=${projectId}`, updatedAlignment);
-                console.error('projectId:', projectId);
-                // 刷新对齐数据
-                await refreshAlignmentAndBlockViews(direction === 'doc-to-code' ? 'code' : 'doc');
-                refreshFilteredAlignments();
-                
-//                ElMessage.success(`"${alignment.name}" 对齐完成！`);
-                ElMessageBox.alert(`"${alignment.name}" 对齐完成！`, '提示', {
-                        confirmButtonText: '知道了',
-                        type: 'success'
-                    });
+
+                // 后端异步执行，拿到 task_id 即可，不等结果
+                if (alignResponse.data.status !== 'success') {
+                  throw new Error(alignResponse.data?.message || '对齐任务提交失败');
+                }
+
+                runningAlignments.add(alignment.id)
+                alignmentTaskState[direction].isRunning = true
+                startTaskPolling(projectId)    // 不传 direction，函数内部同时盯两个方向
+
             } catch (error) {
                 console.error('单独对齐失败:', error);
 //                ElMessage.error(`对齐失败: ${error.message}`);
@@ -8306,6 +8511,157 @@ const app = createApp({
                     });
             }
         };
+
+        // 轮询对齐任务状态（数组版：一个接口返回该方向所有需要关注的任务）
+        // 成功判定：上一轮有、这一轮从列表消失的任务（成功结束后端 is_running=0，查不到了）
+        // 失败判定：state === 'FAILURE' 的任务
+        const startTaskPolling = (projectId) => {
+          clearInterval(alignmentTaskState.pollTimer)
+
+          alignmentTaskState.pollTimer = setInterval(async () => {
+            let allStopped = true
+            const activeAids = new Set() //本轮两个方向所有再跑项的 aid 汇总
+
+            for (const [direction, category] of [['doc-to-code', 'single_req2code'], ['code-to-doc', 'single_code2req'],
+            ['review', 'single_review']]) {
+              try {
+                const res = await axios.get(`/api/alignment-task-snapshot/${projectId}/${category}`)
+                if (res.data.status !== 'success') continue
+
+                // 兼容数组 / 单个对象 / 空
+                const raw = res.data.data
+                const taskList = Array.isArray(raw) ? raw : (raw ? [raw] : [])
+                const activeTasks = taskList.filter(t => t.state !== 'FAILURE')
+                const failedTasks = taskList.filter(t => t.state === 'FAILURE')
+                const currentIds = new Set(taskList.map(t => t.taskId))
+
+                // 1. 新出现的失败任务 → 计数 + 停止转圈（不弹窗）
+                for (const t of failedTasks) {
+                  if (!consumedFailedTasks.has(t.taskId)) {
+                    consumedFailedTasks.add(t.taskId)
+                    const aid = t.alignmentId ?? t.alignment_id
+                    if (aid) runningAlignments.delete(aid)
+                    roundResults.failedCount++
+                  }
+                }
+
+                // 2. 上一轮有、这一轮消失的任务 = 刚成功结束 → 计数 + 停止转圈（不弹窗）
+                for (const t of (prevTasks[direction] || [])) {
+                  if (!currentIds.has(t.taskId) && !consumedFailedTasks.has(t.taskId)) {
+                    const aid = t.alignmentId ?? t.alignment_id
+                    if (aid) runningAlignments.delete(aid)
+                    roundResults.succeededCount++
+                  }
+                }
+                prevTasks[direction] = taskList   // 记录本轮列表，供下轮对比
+
+                if (activeTasks.length === 0) {
+                  if (alignmentTaskState[direction].isRunning) {
+                    alignmentTaskState[direction].isRunning = false
+                    if (direction === 'review') {
+                      // 刷新对齐数据
+                      await fetchAlignments();
+                      await fetchAllAlignments();
+                      await fetchIssues();
+
+                      await refreshAlignmentReq2code();
+                    } else {
+                      await refreshAlignmentAndBlockViews(category)
+                    }
+                  }
+                  continue
+                }
+
+                alignmentTaskState[direction].isRunning = true
+                allStopped = false
+
+                activeTasks.forEach(t => {
+                  const aid = t.alignmentId ?? t.alignment_id
+                  if (aid) activeAids.add(aid)
+                })
+
+              } catch (e) {
+                console.error(`轮询任务状态失败 (${direction}):`, e)
+                // 网络抖动不停止轮询
+                if (alignmentTaskState[direction].isRunning) allStopped = false
+              }
+            }
+
+            // 两个方向都处理完后，统一同步一次转圈集合
+            for (const aid of [...runningAlignments]) {
+              if (!activeAids.has(aid)) runningAlignments.delete(aid)
+            }
+            activeAids.forEach(aid => runningAlignments.add(aid))
+
+            // 两个方向都确认没有任务了，停掉定时器
+            if (allStopped) {
+              clearInterval(alignmentTaskState.pollTimer)
+              alignmentTaskState.pollTimer = null
+              runningAlignments.clear()
+
+              // 本轮全部结束，统一弹一个汇总框
+              if (roundResults.failedCount > 0) {
+                ElMessageBox.alert(
+                  `${roundResults.failedCount} 条任务失败`,
+                  '对齐结果',
+                  { type: 'error', confirmButtonText: '知道了' }
+                )
+              } else if (roundResults.succeededCount > 0) {
+                ElMessageBox.alert('全部任务执行成功', '执行结果', { type: 'success', confirmButtonText: '知道了' })
+              }
+              roundResults.succeededCount = 0
+              roundResults.failedCount = 0
+            }
+          }, 2000)  // 2 秒一次，可按后端压力调整
+        }
+
+        // 页面加载时恢复正在执行的对齐任务状态（两个方向都查）
+        // 离场期间的成败一律忽略：清空汇总计数，失败任务静默消费
+        const resumeAlignmentTask = async () => {
+          const urlParams = new URLSearchParams(window.location.search)
+          const projectId = urlParams.get('project_id')
+          if (!projectId) return
+
+          // 离场期间的成败不补报
+          roundResults.succeededCount = 0
+          roundResults.failedCount = 0
+
+          let anyRunning = false
+          for (const [direction, category] of [['doc-to-code', 'single_req2code'], ['code-to-doc', 'single_code2req'],
+          ['review', 'single_review']]) {
+            try {
+              const res = await axios.get(`/api/alignment-task-snapshot/${projectId}/${category}`)
+              if (res.data.status !== 'success') continue
+
+              const raw = res.data.data
+              const taskList = Array.isArray(raw) ? raw : (raw ? [raw] : [])
+
+              // 刷新回来看到的失败任务：静默消费（失败发生在离场期间，不提示不计数）
+              taskList.filter(t => t.state === 'FAILURE').forEach(t => {
+                consumedFailedTasks.add(t.taskId)
+              })
+              prevTasks[direction] = taskList   // 把当前快照记为基准，之后消失的任务才算"新结束"
+
+              const activeTasks = taskList.filter(t => t.state !== 'FAILURE')
+
+              // 恢复真正在执行的任务：标状态、转圈、重启轮询
+              if (activeTasks.length > 0) {
+                alignmentTaskState[direction].isRunning = true
+                activeTasks.forEach(t => {
+                  const aid = t.alignmentId ?? t.alignment_id
+                  if (aid) runningAlignments.add(aid)
+                })
+                anyRunning = true
+              }
+            } catch (e) {
+              console.error(`恢复任务状态失败 (${direction}):`, e)
+            }
+          }
+
+          if (anyRunning) {
+            startTaskPolling(projectId)
+          }
+        }
         
         
         //==========调整附加的审查提示词的功能=============
@@ -8343,7 +8699,7 @@ const app = createApp({
           // 3. 关闭弹窗
           showSingleReview.value = false
 
-          await refreshAlignmentReq2code()
+          await refreshAlignmentReq2code();
         }
         //=======================
         
@@ -8414,35 +8770,27 @@ const app = createApp({
                 const urlParams = new URLSearchParams(window.location.search);
                 const projectId = urlParams.get('project_id');
                 // 调用后端审查API
-                await axios.post('/api/review-alignment-addprompt', {
+                const reviewResponse = await axios.post('/api/review-alignment-addprompt', {
                     projectPath: projectPath.value,
                     docFile: selectedDocFile.value,
                     alignment: alignment,
+                    align_id: alignment.id,
                     project_id: projectId,
                     userInputPrompt: userPrompt, //增加用户的输入作为提示词
                     promptType: promptType
                 });
-                
-                
-               /*  await axios.post('/api/review-alignment', {
-                    projectPath: projectPath.value,
-                    docFile: selectedDocFile.value,
-                    alignment: alignment
-                }); */
-                
-                // 刷新对齐数据
-                await fetchAlignments();
-                await fetchAllAlignments();
-                await fetchIssues();
-                
-                //ElMessage.success(`"${alignment.name}" 审查完成！`);
-                await refreshAlignmentReq2code()
-                ElMessageBox.alert(`"${alignment.name}" 审查完成！`, '提示', {
-                        confirmButtonText: '知道了',
-                        type: 'success'
-                    });
+
+                // 后端异步执行，拿到 task_id 即可，不等结果
+                if (reviewResponse.data.status !== 'success') {
+                  throw new Error(reviewResponse.data?.message || '审查任务提交失败')
+                }
+
+                runningAlignments.add(alignment.id)
+                alignmentTaskState['review'].isRunning = true
+                startTaskPolling(projectId)
+
             } catch (error) {
-                await refreshAlignmentReq2code()
+                await refreshAlignmentReq2code();
                 console.error('单独审查失败:', error);
 //                ElMessage.error(`审查失败: ${error.message}`);
                 ElMessageBox.alert(`审查失败: ${error.message}`, '提示', {
@@ -8461,7 +8809,7 @@ const app = createApp({
                 console.error("Error deleting alignment:", err);
                 ElMessage.error(`删除失败: ${err.message}`);
             }
-            await refreshAlignmentReq2code()
+            await refreshAlignmentReq2code();
         }
 
         // 删除对齐关系中的范围
@@ -10407,7 +10755,6 @@ const app = createApp({
         // ========== 权限 & 徽标 ==========
         const isAdmin = ref(false);
         const pendingCount = ref(0);
-
         const initAdmin = async () => {
           // 按你项目实际改：localStorage / cookie / 接口 获取角色
           try {
@@ -10417,6 +10764,7 @@ const app = createApp({
               const savedModel = res.data.data.default_model_key || 'modelA';
               selectModel.value = savedModel;
               activeModel.value = savedModel;
+              currentUserID.value = res.data.data.user_id;
               try {
                 const res = await axios.post('/api/select-model', { model: savedModel, type: "init" });
                 modelList.value = res.data.data
@@ -10648,6 +10996,90 @@ const app = createApp({
           }
         };
 
+        // c/c++ 手动对齐的时候是否自动加入.h头文件
+        const STORAGE_PREFIX = 'app';
+        const cache = new Map();
+        const currentUserID = ref(-1);
+        const isCPPPrCFileBool =ref(true);
+
+        const readStorage = (key, defaultValue) => {
+            try {
+                const raw = localStorage.getItem(key);
+                return raw === null ? defaultValue : JSON.parse(raw);
+            } catch {
+                return defaultValue;
+            }
+        };
+
+        const writeStorage = (key, val) => {
+            try {
+                localStorage.setItem(key, JSON.stringify(val));
+            } catch {
+                // 忽略写入失败
+            }
+        };
+
+        const usePersistentSwitch = (storageKey, defaultValue = false) => {
+            const key = STORAGE_PREFIX + storageKey;
+
+            if (cache.has(key)) return cache.get(key);
+
+            const value = ref(readStorage(key, defaultValue));
+
+            let syncing = false;
+
+            watch(
+              value,
+              (val) => {
+                  if (syncing) return;
+                  writeStorage(key, val);
+              },
+              {flush: 'sync'}
+            );
+
+            value.refresh = () => {
+              const latest = readStorage(key, defaultValue);
+              if (latest === value.value) return;
+              syncing = true;
+              value.value = latest;
+              syncing = false;
+            }
+
+            if (typeof window !== 'undefined') {
+              window.addEventListener('storage', (e) => {
+                  if (e.key !== key) return;
+                  value.refresh();
+              });
+            }
+
+            cache.set(key, value);
+            return value;
+        };
+
+        const CPP_EXTENSIONS = new Set([
+            '.c', '.h',
+            '.cpp', '.cc', '.cxx', '.c++',
+            '.hpp', '.hh', '.hxx', '.h++',
+            '.inl', '.ipp', '.ixx', '.cppm',
+            '.tcc', '.tpp',
+        ]);
+
+        const isCPPPrCFile = () => {
+            const fileName = selectedCodeFile.value
+            const index = fileName.lastIndexOf('.')
+            if (index === -1) return false;
+
+            const ext = fileName.slice(index).toLowerCase();
+            return CPP_EXTENSIONS.has(ext);
+        };
+
+        watch(showCodeSelectionDialog, (open) => {
+            isCPPPrCFileBool.value = isCPPPrCFile();
+            if (open) autoAddHeadFile.refresh();
+        });
+
+        const autoAddHeadFile = usePersistentSwitch('autoAddHeadFile', false);
+
         // ================= 手动对齐 =================
         // project_id：改成你页面上实际的项目 id 变量，没有就固定 1
         const alignProjectId = getProjectId();
@@ -10673,10 +11105,15 @@ const app = createApp({
         const alignRecordPage = ref(1);
         const alignRecordLoading = ref(false);
         const activeAlignRecordId = ref(null); // 当前点击的对齐记录 id
+        const alignRecordCheckedIds = ref([]); // 多选删除：勾选的对齐记录 id 数组
 
         // ---- 右栏：代码树 ----
         const alignTreeLoading = ref(false);
         const alignFileChildrenMap = reactive({}); // 文件 -> 子节点缓存
+
+        // ---- 调用图关联扩展 ----
+        const alignExpandCallGraph = ref(false);
+        const alignCallGraphDepth = ref(1); // 调用图扩展深度（1~8，默认 1 = 只带直接关联）
 
         const openManualAlign = () => {
           alignSelectedReqIds.value = [];
@@ -10685,6 +11122,8 @@ const app = createApp({
           alignRecordPage.value = 1;
           alignDialogVisible.value = true; // @open 里统一加载
           alignOriginalCodeIds.value = [];
+          alignExpandCallGraph.value = false;
+          alignCallGraphDepth.value = 1;
         };
 
         // 弹窗打开时加载需求列表 + 对齐记录（代码树 lazy 自动加载一级文件）
@@ -10900,6 +11339,7 @@ const app = createApp({
 
           alignSaving.value = true;
           try {
+            let expandAdded = 0;
             if (activeAlignRecordId.value) {
               const codeChanged = JSON.stringify([...alignOriginalCodeIds.value].sort()) !== JSON.stringify([...codeIds].sort());
 
@@ -10908,12 +11348,15 @@ const app = createApp({
                 project_id: alignProjectId,
                 path: alignProjectPath,
                 code_ids: codeIds,
-                code_changed: codeChanged
+                code_changed: codeChanged,
+                expand_call_graph: alignExpandCallGraph.value,
+                call_graph_depth: alignCallGraphDepth.value
               }
               if (alignReqChanged.value) payload.doc_block_ids = docIds; // 变更了才带
               // 修改已有对齐
               const res = await axios.post('/api/alignment/update', payload);
               if (res.data.code !== 0) throw new Error(res.data.msg || '接口返回异常');
+              expandAdded = res.data.data?.expand_added || 0;
             } else {
               // 新增对齐
               const res = await axios.post('/api/alignment/save', {
@@ -10921,16 +11364,60 @@ const app = createApp({
                 path: alignProjectPath,
                 doc_block_id: docIds[0],
                 code_ids: codeIds,
+                expand_call_graph: alignExpandCallGraph.value,
+                call_graph_depth: alignCallGraphDepth.value
               });
               if (res.data.code !== 0) throw new Error(res.data.msg || '接口返回异常');
+              expandAdded = res.data.data?.expand_added || 0;
             }
             ElementPlus.ElMessage.success(activeAlignRecordId.value ? '修改成功' : '对齐成功');
+            // 新增成功后情况两侧选中状态，避免残留到下一次操作
+            alignSelectedReqIds.value = [];
+            alignTreeRef.value && alignTreeRef.value.setCheckedKeys([]);
             // alignDialogVisible.value = false;
             await loadAlignmentList();
           } catch (e) {
             ElementPlus.ElMessage.error('操作失败：' + e.message);
           } finally {
             alignSaving.value = false;
+          }
+        };
+
+        // ---- 多选删除：勾选切换 ----
+        const toggleAlignRecordCheck = (id) => {
+          const idx = alignRecordCheckedIds.value.indexOf(id);
+          if (idx >= 0) alignRecordCheckedIds.value.splice(idx, 1);
+          else alignRecordCheckedIds.value.push(id);
+        };
+
+        // ---- 多选删除：批量删除勾选的对齐记录 ----
+        const batchDeleteAlignRecords = async () => {
+          const ids = [...alignRecordCheckedIds.value];
+          if (!ids.length) {
+            ElementPlus.ElMessage.warning('请先勾选要删除的对齐记录');
+            return;
+          }
+          try {
+            await ElementPlus.ElMessageBox.confirm(`确认删除选中的 ${ids.length} 条对齐记录吗？`, '提示', { type: 'warning' });
+          } catch { return; } // 用户取消
+          try {
+            const res = await axios.post('/api/alignment/batch_delete', {
+              ids,
+              project_id: alignProjectId,
+            });
+            if (res.data.code !== 0) throw new Error(res.data.msg || '接口返回异常');
+            ElementPlus.ElMessage.success(`已删除 ${res.data.data?.deleted ?? ids.length} 条对齐记录`);
+            // 正在修改的记录被一起删掉时，退出修改模式
+            if (activeAlignRecordId.value && ids.includes(activeAlignRecordId.value)) {
+              activeAlignRecordId.value = null;
+              alignReqChanged.value = false;
+              alignOriginalCodeIds.value = [];
+            }
+            alignRecordCheckedIds.value = [];
+            loadAlignmentList();  // 刷新对齐列表
+            loadAlignReqList();   // 刷新需求列表状态
+          } catch (e) {
+            ElementPlus.ElMessage.error('批量删除失败：' + e.message);
           }
         };
 
@@ -11056,28 +11543,151 @@ const app = createApp({
           }
         };
 
+
+        /* ================== 一键审查弹窗 ================== */
+        const autoReviewVisible = ref(false);       // 弹窗是否显示
+        const autoReviewSubmitting = ref(false);   // 是否提交中（防重复点击）
+
+        // 表单状态（默认值严格对齐需求）
+        const autoReviewForm = reactive({
+            requirementSplit: 'auto',    // 'clear'=清空并分解 | 'auto'=自动分解
+            codeSplit: 'auto',           // 固定 'auto'
+            alignDirection: 'req2code',  // 'req2code'=需求->代码 | 'code2req'=代码->需求
+            includeRelated: false,       // 是否含关联代码块
+            relatedDepth: 1,             // 关联层数：1~5
+            reviewMode: 'pureCode',   // 'consistency'=文实一致性 | 'pureCode'=纯代码
+        });
+
+        // 打开 / 关闭弹窗
+        const openAutoReview = () => {
+            autoReviewVisible.value = true;
+        };
+        const closeAutoReview = () => {
+            autoReviewVisible.value = false;
+        };
+
+        // 关闭后重置表单（绑定 el-dialog 的 @closed）
+        const resetAutoReviewForm = () => {
+            autoReviewForm.requirementSplit = 'auto';
+            autoReviewForm.codeSplit = 'auto';
+            autoReviewForm.alignDirection = 'req2code';
+            autoReviewForm.includeRelated = false;
+            autoReviewForm.relatedDepth = 1;
+            autoReviewForm.reviewMode = 'pureCode';
+        };
+
+        //等待自动对齐完成
+        const waitForCondition = (cond, interval = 2000, timeout = 0) =>
+            new Promise((resolve) => {
+                    const start = Date.now();
+                    const timer = setInterval(() =>{
+                        if (cond()) { clearInterval(timer); resolve(true)}
+                        else if (timeout && Date.now() - start > timeout) { clearInterval(timer); resolve(false) }
+                    }, interval)
+            })
+
+        // 点击「确定」：二次确认 -> 依次调用现有的 4 个方法
+        const confirmAutoReview = async () => {
+            // 1. 二次确认；用户取消则返回，弹窗保持打开
+            try {
+                await ElMessageBox.confirm(
+                    '点击确定后，将依次执行需求分解、代码分解、自动对齐、自动审查，过程中请勿关闭页面。是否继续？',
+                    '二次确认',
+                    {
+                        confirmButtonText: '确定',
+                        cancelButtonText: '取消',
+                        type: 'warning',
+                        closeOnClickModal: false,
+                    }
+                );
+            } catch {
+                return; // 用户取消
+            }
+
+            // 2. 按勾选依次调用已有的方法（前一个完成再调下一个）
+            autoReviewSubmitting.value = true;
+            try {
+                // ① 需求分解：清空并分解 / 自动分解
+                console.log("开始需求分解！")
+                if (autoReviewForm.requirementSplit === 'clear') {
+                    await handleSplit('clear');
+                } else {
+                    await handleSplit('auto');
+                }
+
+                // ② 代码分解：代码分解
+                console.log("开始代码分解！")
+                await startAutoCodeSplit(false);
+
+                // ③ 自动对齐：需求→代码 / 代码→需求
+                console.log("开始自动对齐！")
+                await fetchAlignments();
+                alignExpandCallGraph.value = autoReviewForm.includeRelated
+                alignCallGraphDepth.value = autoReviewForm.relatedDepth;
+                if (autoReviewForm.alignDirection === 'req2code') {
+                    await startAutoAlignmentWithDirection('reqToCode');
+                } else {
+                    await startAutoAlignmentWithDirection('codeToReq');
+                }
+
+                // 等待自动对齐完成
+                const alignDone = await waitForCondition(() => !isAutoAligning.value, 2000, 1000*60*60*24*2);
+                if (!alignDone) {
+                    ElMessage.warning("等待自动对齐超时， 任务可能仍在后台执行，将继续发送审查");
+                }
+
+                // ④ 自动审查：文实一致性 / 纯代码
+                console.log("开始自动审查！")
+                const reviewType = autoReviewForm.reviewMode === 'consistency'
+                    ? 'review'        // 文实一致性审查
+                    : 'reviewCode'    // 纯代码审查
+                console.log("审查类型" + reviewType)
+                await startAutoReview(reviewType);
+
+                ElMessage.success('自动审查已触发');
+                autoReviewVisible.value = false;
+            } finally {
+                autoReviewSubmitting.value = false;
+            }
+        };
+
         // ========== 生命周期 ==========
         onMounted(async () => {
           resumeUploadTaskIfRunning()
           await initAdmin();
           await fetchPendingCount();
+          resumeAlignmentTask()
         });
 
         /***********************
          * 暴露到模板
          ***********************/
         return {
+            // 一键审查
+            autoReviewVisible,
+            autoReviewSubmitting,
+            autoReviewForm,
+            openAutoReview,
+            closeAutoReview,
+            resetAutoReviewForm,
+            confirmAutoReview,
 
+            // 需求分解
+            splitDialogVisible, splitLoading, handleSplit,
+
+            runningAlignments,
             // 手动对齐
             alignDialogVisible, alignSaving, alignTreeRef, alignReqList, alignReqTotal, alignReqPage, alignReqLoading,
             alignSelectedReqIds, alignRecordList, alignRecordTotal, alignRecordPage, alignRecordLoading,
             activeAlignRecordId, alignTreeLoading, openManualAlign, loadAlignData, loadAlignReqList, loadAlignmentList,
             loadAlignCodeNode, handleAlignReqClick, handleAlignRecordClick, clearAlignSelection, confirmManualAlign,
-            deleteAlignRecord,
+            deleteAlignRecord, alignExpandCallGraph, alignCallGraphDepth,
             // 手动对齐-需求详情弹窗
             reqDetailVisible, reqDetailLoading, reqDetailData, reqDetailHtml, openReqDetail,
             // 手动对齐-查看代码调用图
             fetchWholeCodeContent, openCodeSelectionFromAlignTree, codeSelectionHideOpPanel,
+            // 手动对齐-多选删除
+            alignRecordCheckedIds, toggleAlignRecordCheck, batchDeleteAlignRecords,
 
             // code文件右键菜单对齐功能
             contextMenuVisible,
@@ -11130,6 +11740,10 @@ const app = createApp({
             fetchLogList,
             handleLogSortChange,
             handleLogPageChange,
+
+            // c/c++ 手动对齐的时候是否自动加入.h头文件
+            autoAddHeadFile,
+            isCPPPrCFileBool,
 
             // 对齐视图/块视图匹配问题单变色
             blockHasIssue,
@@ -11251,7 +11865,7 @@ const app = createApp({
             handleNodeClick,
             contextMenu,
             showContextMenu,
-            restartSelectedAlignmentFromContextMenu,
+//            restartSelectedAlignmentFromContextMenu,
             clearAlignmentTargetFromContextMenu,
             alignBlockFromContextMenu,
             manualAlignBlockFromContextMenu,

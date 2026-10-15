@@ -801,6 +801,13 @@
                                                 <span v-if="!isAutoAligning">自动对齐</span>
                                                 <span v-else>停止对齐</span>
                                             </el-button>
+                                            <el-button
+                                                size="small"
+                                                type="primary"
+                                                plain
+                                                @click="openAutoReview">
+                                                <span>一键审查</span>
+                                            </el-button>
                                         </div>
                                     </div>
                                     <div class="content-card workspace-content-card workspace-content-card--doc">
@@ -1122,13 +1129,13 @@
                                         </div>
                                         <div class="alignment-list alignment-list--alignment">
                                             <div v-if="sidebarAlignments && sidebarAlignments.length > 0">
-                                                 <div
+                                                <div
                                                     v-for="alignment in sidebarAlignments"
                                                     :key="alignment.id"
                                                     :id="'alignment-item-' + alignment.id"
                                                     class="alignment-list-item-container"
                                                  >
-                                                    <div
+                                                 <div
                                                         class="alignment-list-item"
                                                         :class="{ 'issue-bg': alignmentHasIssue(alignment), 'selected': isBatchAlignmentSelected(alignment) }"
                                                         @click="batchSelectionMode ? toggleBatchAlignment(alignment) : (handleAlignmentItemClick(alignment), toggleAlignmentExpansion(alignment.id))"
@@ -1142,7 +1149,10 @@
                                                             @change="toggleBatchAlignment(alignment)"
                                                         ></el-checkbox>
                                                         <el-tooltip effect="light" :content="alignment.name" placement="left">
-                                                            <span class="alignment-title">${ alignment.name }</span>
+                                                            <span class="alignment-title">
+                                                                 <i v-if="runningAlignments.has(alignment.id)" class="fas fa-spinner fa-spin"></i>
+                                                                ${ alignment.name }
+                                                            </span>
                                                         </el-tooltip>
                                                         <div class="alignment-item-meta">
                                                             <el-tag
@@ -1404,7 +1414,7 @@
                                         :id="'issue-row-' + issue.id"
                                         class="issue-row"
                                         :class="{ 'selected': selectedIssueIds.has(issue.id), 'review-current': currentReviewIssueId === issue.id }"
-                                        @click="selectIssue(issue)"
+                                        @click="toggleIssueSelection(issue)"
                                         @dblclick="showIssueDetail(issue)"
                                     >
                                         <div class="issue-cell issue-checkbox-cell" @click.stop="toggleIssueSelection(issue)">
@@ -1648,6 +1658,16 @@
             <div style="margin-bottom: 16px; font-size: 14px; line-height: 1.6;">
                 请选择自动对齐的方向。对于重新对齐，将清除已有的代码对齐结果后按所选方向重新执行自动对齐。
             </div>
+            <el-checkbox v-model="alignExpandCallGraph" size="small" style="margin-right: 4px">
+            含关联代码块
+            </el-checkbox>
+            <el-input-number
+            v-if="alignExpandCallGraph"
+            v-model="alignCallGraphDepth"
+            :min="1" :max="5" size="small"
+            style="width: 92px; margin-right: 8px"
+            title="调用图扩展深度">
+            </el-input-number>
             <template #footer>
                 <el-button @click="showAlignmentDirectionDialog = false">取消</el-button>
                 <el-button type="primary" @click="handleAlignmentDirectionSelect('reqToCode')">需求 → 代码</el-button>
@@ -1803,8 +1823,18 @@
         >
           <div style="margin-bottom: 15px; font-size: 14px; color: #666;">
             <i class="fas fa-info-circle"></i> 可选，编辑提示词，用于优化对齐质量。
-          </div>
 
+          </div>
+          <el-checkbox v-model="alignExpandCallGraph" size="small" style="margin-right: 4px">
+            含关联代码块
+          </el-checkbox>
+          <el-input-number
+            v-if="alignExpandCallGraph"
+            v-model="alignCallGraphDepth"
+            :min="1" :max="5" size="small"
+            style="width: 92px; margin-right: 8px"
+            title="调用图扩展深度">
+          </el-input-number>
           <!-- 输入框 -->
           <el-input
             v-model="AddAlignPrompt"
@@ -2294,6 +2324,7 @@
             width="1320px"
             class="manual-align-dialog manual-align-dialog--code"
             :close-on-click-modal="false"
+            style="margin-top: 8vh;"
             @close="resetManualAlignFromBlock"
             @closed="codeSelectionHideOpPanel = false"
         >
@@ -2359,6 +2390,13 @@
                                     <el-switch
                                         v-model="callGraphEnabled"
                                         :disabled="!currentCodeSelectionSupportsCallGraph"
+                                    ></el-switch>
+                                </div>
+                                <div class="manual-align-toggle-row">
+                                    <span>添加项目头文件</span>
+                                    <el-switch
+                                        v-model="autoAddHeadFile"
+                                        :disabled="!isCPPPrCFileBool"
                                     ></el-switch>
                                 </div>
                             </div>
@@ -2978,9 +3016,18 @@
 
             <div class="align-panel align-panel-middle">
               <div class="align-panel-title">
-                对齐
-                <el-tag v-if="activeAlignRecordId" type="warning" size="small">修改中</el-tag>
-                <span v-else class="align-panel-count">共 ${ alignRecordTotal } 条</span>
+                  <span style="display: flex; align-items: center; gap: 6px;">
+                    对齐
+                    <el-tag v-if="activeAlignRecordId" type="warning" size="small">修改中</el-tag>
+                  </span>
+                  <span style="display: flex; align-items: center; gap: 6px;">
+                    <el-button
+                      v-if="alignRecordCheckedIds.length"
+                      size="small" text type="danger"
+                      @click="batchDeleteAlignRecords"
+                    >删除选中（${ alignRecordCheckedIds.length }）</el-button>
+                    <span class="align-panel-count">共 ${ alignRecordTotal } 条</span>
+                  </span>
               </div>
               <div class="align-panel-body" v-loading="alignRecordLoading">
                 <template v-if="alignRecordList.length">
@@ -2992,6 +3039,12 @@
                     @click="handleAlignRecordClick(item)"
                   >
                     <div class="align-record-head">
+                        <el-checkbox
+                          :model-value="alignRecordCheckedIds.includes(item.id)"
+                          size="small"
+                          @change="toggleAlignRecordCheck(item.id)"
+                          @click.stop
+                        ></el-checkbox>
                         <span class="align-record-name">${ item.doc_block_name || '（未命名需求）' }</span>
                         <el-tag v-if="item.is_alignment === 1" type="success" size="small">已对齐</el-tag>
                         <el-tag v-else type="info" size="small">未对齐</el-tag>
@@ -3021,7 +3074,16 @@
             <div class="align-panel">
               <div class="align-panel-title">
                 代码
-                <span>
+                <span class="align-tree-actions">
+                    <el-checkbox v-model="alignExpandCallGraph" size="small">含关联代码块</el-checkbox>
+                    <el-input-number
+                      v-if="alignExpandCallGraph"
+                      v-model="alignCallGraphDepth"
+                      :min="1" :max="5" size="small"
+                      class="align-depth-input"
+                      title="调用图扩展深度">
+                    </el-input-number>
+
                     <el-button size="small" text type="primary" @click="openCodeSelectionFromAlignTree">查看调用图</el-button>
                     <el-button size="small" text @click="clearAlignSelection">清空选中</el-button>
                 </span>
@@ -3067,7 +3129,128 @@
           </div>
           <div class="doc-content-rendered" v-loading="reqDetailLoading" v-html="reqDetailHtml"></div>
         </el-dialog>
+        <!-- 需求分解弹窗 -->
+        <el-dialog v-model="splitDialogVisible" title="需求分解" width="480px">
+            <el-alert type="info" :closable="false" show-icon title="自动分解"
+                      description="自动分解将替换当前需求块，并重建需求块对应的初始化对齐关系；不会清空代码块或其他对齐关系。">
+            </el-alert>
+            <el-alert type="error" :closable="false" show-icon title="清空并分解"
+                      description="清空并分解将清空当前数据库中的所有对齐关系和问题单, 在执行自动分解。此操作不可恢复，请谨慎选择。"
+                      style="margin-top: 10px"
+            >
+            </el-alert>
+            <template #footer>
+                <el-button size="small" type="danger" plain
+                           :loading="splitLoading && splitMode === 'clear'"
+                           @click="handleSplit('clear')">清空并分解</el-button>
+                <el-button size="small" type="primary" plain
+                           :loading="splitLoading && splitMode === 'clear'"
+                           @click="handleSplit('auto')">自动分解</el-button>
+                <el-button size="small" type="primary" @click="splitDialogVisible = false">取消</el-button>
+            </template>
+        </el-dialog>
 
+        <!-- 一键审查弹窗 -->
+        <el-dialog v-model="autoReviewVisible" title="一键审查" width="640px"
+                   :close-on-click-modal="false" @closed="resetAutoReviewForm">
+
+            <!-- 1. 需求分解 -->
+            <div class="ar-section">
+                <div class="ar-section__head">
+                    <span class="ar-section__title">需求分解</span>
+                    <el-tooltip placement="top" effect="light">
+                        <template #content>
+                            <div class="ar-tip">
+                                <p class="ar-tip__title">需求分解说明</p>
+                                <p class="ar-tip__text">
+                                    <p class="ar-tip__text__title">自动分解:</p>自动分解将替换当前需求块，并重建需求块对应的初始化对齐关系；不会清空代码块或其他对齐关系。<br><br>
+                                    <p class="ar-tip__text__title">清空并分解:</p>清空并分解将清空当前数据库中的所有对齐关系和问题单, 在执行自动分解。此操作不可恢复，请谨慎选择。
+                                </p>
+                            </div>
+                        </template>
+                        <i class="ar-info">i</i>
+                    </el-tooltip>
+                </div>
+                <el-radio-group v-model="autoReviewForm.requirementSplit">
+                    <el-radio value="clear">清空并分解</el-radio>
+                    <el-radio value="auto">自动分解</el-radio>
+                </el-radio-group>
+            </div>
+
+            <!-- 2. 代码分解 -->
+            <div class="ar-section">
+                <div class="ar-section__head">
+                    <span class="ar-section__title">代码分解</span>
+                    <el-tooltip placement="top" effect="light">
+                        <template #content>
+                            <div class="ar-tip">
+                                <p class="ar-tip__title">代码分解说明</p>
+                                <p class="ar-tip__text">代码分解将替换当前代码块并重建调用图；不会清空需求块或已有对齐关系。</p>
+                            </div>
+                        </template>
+                        <i class="ar-info">i</i>
+                    </el-tooltip>
+                </div>
+                <el-radio-group v-model="autoReviewForm.codeSplit">
+                    <el-radio value="auto">自动分解</el-radio>
+                </el-radio-group>
+            </div>
+
+            <!-- 3. 自动对齐 -->
+            <div class="ar-section">
+                <div class="ar-section__head">
+                    <span class="ar-section__title">自动对齐</span>
+                    <el-tooltip placement="top" effect="light">
+                        <template #content>
+                            <div class="ar-tip">
+                                <p class="ar-tip__title">自动对齐说明</p>
+                                <p class="ar-tip__text">请选择自动对齐的方向。对于重新对齐，将清除已有的代码对齐结果后按所选方向重新执行自动对齐。</p>
+                            </div>
+                        </template>
+                        <i class="ar-info">i</i>
+                    </el-tooltip>
+                </div>
+                <el-radio-group v-model="autoReviewForm.alignDirection">
+                    <el-radio value="req2code">需求→代码</el-radio>
+                    <el-radio value="code2req">代码→需求</el-radio>
+                </el-radio-group>
+                <div class="ar-extra">
+                    <el-checkbox v-model="autoReviewForm.includeRelated">含关联代码块</el-checkbox>
+                    <el-input-number v-if="autoReviewForm.includeRelated"
+                                     v-model="autoReviewForm.relatedDepth"
+                                     :min="1" :max="5" size="small" />
+                </div>
+            </div>
+
+            <!-- 4. 自动审查 -->
+            <div class="ar-section">
+                <div class="ar-section__head">
+                    <span class="ar-section__title">自动审查</span>
+                    <el-tooltip placement="top" effect="light">
+                        <template #content>
+                            <div class="ar-tip">
+                                <p class="ar-tip__title">自动审查说明</p>
+                                <p class="ar-tip__text">
+                                    <p class="ar-tip__text__title">文实一致性审查:</p>文实一致性审查核对文档描述与实际代码是否一致。<br><br>
+                                    <p class="ar-tip__text__title">纯代码审查:</p>仅针对代码本身的规范与质量问题进行检查。
+                                </p>
+                            </div>
+                        </template>
+                        <i class="ar-info">i</i>
+                    </el-tooltip>
+                </div>
+                <el-radio-group v-model="autoReviewForm.reviewMode">
+                    <el-radio value="consistency">文实一致性审查</el-radio>
+                    <el-radio value="pureCode">纯代码审查</el-radio>
+                </el-radio-group>
+            </div>
+
+            <!-- 底部按钮 -->
+            <template #footer>
+                <el-button @click="closeAutoReview">取消</el-button>
+                <el-button type="primary" :loading="autoReviewSubmitting" @click="confirmAutoReview">确定</el-button>
+            </template>
+        </el-dialog>
     </div>
 </div>
 

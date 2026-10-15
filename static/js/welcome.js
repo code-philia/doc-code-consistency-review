@@ -136,7 +136,7 @@ const app = createApp({
         const importDocType = ref('issue');
         
         // 文件源相关
-        const fileSourceMode = ref('server'); // 'server' or 'local'
+        const fileSourceMode = ref('local'); // 'server' or 'local'
         const serverFileList = ref([]);
         const selectedServerFile = ref('');
         const importFileList = ref([]); // 本地上传文件列表
@@ -203,7 +203,8 @@ const app = createApp({
             return kbList.value.find(kb => kb.name === targetName) || null;
         };
 
-        
+        const previewTaskId = ref('')
+
         // 开始解析
         const startPreview = async () => {
             const targetKb = resolveTargetKb();
@@ -280,6 +281,7 @@ const app = createApp({
                 if (response.data.status === 'success') {
                     // 把多文件结果扁平化成表格需要的格式
                     const respData = response.data.data;
+                    previewTaskId.value = response.data.task_id
 
                     // 判断是多文件结构
                     if (Array.isArray(respData) && respData.length > 0 && respData[0].preview_data !== undefined) {
@@ -322,8 +324,12 @@ const app = createApp({
             }
         };
 
+        const currentRawRow = ref({});
+        const editForm = ref({});
+        const metaEditable = ref(false);  // 当前详情是否允许编辑 domain/category
+
         // 查看详情
-        const viewDetail = (row) => {
+        const viewDetail = (row, editable) => {
             // Check if it's a KB item (has meta field) or a raw preview item
             let displayItem = {};
             
@@ -351,6 +357,14 @@ const app = createApp({
                 'meta': '元数据',
                 'GenReq': '生成需求',
                 'GenMermaid': '生成流程图',
+                'domain': '专业领域',
+                'summary': '概述',
+                'bad_code': '违背代码',
+                'good_code': '遵循代码',
+                'cause': '问题原因',
+                'fix': '改正措施',
+                'lesson': '启示',
+                'keywords': '关键词',
             };
             displayItem = {};
             const kbType = row.type || row.kbType || currentKb.value?.type || ''
@@ -359,7 +373,8 @@ const app = createApp({
             console.log(schema)
             console.log('row')
             console.log(row.meta)
-            
+            console.log(row)
+
 
             if (schema) {
                 // 有配置的类型, 只显示 schema 里定义的字段
@@ -375,6 +390,8 @@ const app = createApp({
                     })
                 }
             } else {
+                const CASE_FIELD_ORDER = ['title', 'domain', 'category', 'keywords', 'intro', 'summary', 'cause', 'fix',
+                                          'bad_code', 'good_code', 'lesson', 'visio_files', 'source_file']
                 const translate = (key) => keyMap[key] || key;
 
                 // 如果包含 meta 字段且是对象，说明是知识库条目
@@ -382,14 +399,37 @@ const app = createApp({
                     displayItem['编号 (ID)'] = row.id;
                     displayItem['内容 (Content)'] = row.content;
 
-                    for (const [k, v] of Object.entries(row.meta)) {
-                        displayItem[translate(k)] = v;
+                    if (kbType === 'typical_case') {
+                        // 知识库条目: 按固定顺序重组 meta
+                        const orderedMeta = {};
+                        // 先放固定顺序的字段
+                        for (const k of CASE_FIELD_ORDER) {
+                            if (k in row.meta) {
+                                orderedMeta[translate(k)] = row.meta[k]
+                            }
+                        }
+                        // 再追加不在列表中的字段
+                        for (const [k, v] of Object.entries(row.meta)) {
+                            if (!CASE_FIELD_ORDER.includes(k)) {
+                                orderedMeta[translate(k)] = v;
+                            }
+                        }
+                        for (const [k, v] of Object.entries(orderedMeta)) {
+                            displayItem[k] = v;
+                        }
+
+                    } else {
+                        for (const [k, v] of Object.entries(row.meta)) {
+                            displayItem[translate(k)] = v;
+                        }
                     }
+                    editForm.value = { domain: row.meta.domain, category: row.meta.category}
                 } else {
                     // 否则是导入预览条目
                     for (const [k, v] of Object.entries(row)) {
                         displayItem[translate(k)] = v;
                     }
+                    editForm.value = { domain: row.domain, category: row.category}
                 }
             }
 
@@ -397,8 +437,34 @@ const app = createApp({
             console.log('displayItem')
             console.log(displayItem)
             currentDetailItem.value = displayItem;
+            currentRawRow.value = row
+            metaEditable.value = !!editable;
             showDetailDialog.value = true;
         };
+
+        const getEnKey = (key) => {
+            if (key === '专业领域') return 'domain';
+            if (key === '类别') return 'category';
+            return key
+        }
+
+        const saveField = async (field) => {
+            const pk = currentRawRow.value.id;
+            const enField = getEnKey(field)
+            console.log(currentRawRow.value)
+            const value = editForm.value[enField];
+            const kb_name = currentKb.value.name
+            const kb_type = currentKb.value.type
+            try {
+                await axios.post('/api/kb/update_case_field', { id: pk, kb_type: kb_type, kbName: kb_name, field: enField,
+                value: value})
+                currentRawRow.value.meta[enField] = value;
+                currentDetailItem.value[field] = value;
+                ElMessage.success(field + ' 已保存')
+            } catch (e) {
+                ElMessage.error('保存失败: ' + e.message)
+            }
+        }
 
         // 提交入库
         const handleReviewSelectionChange = (val) => {
@@ -419,6 +485,7 @@ const app = createApp({
                 formData.append('kbType', targetKb.type)
                 formData.append('kbName', targetKb.name)
                 formData.append('append', true)
+                formData.append('task_id', previewTaskId.value)
 
                 if (fileSourceMode.value === 'server') {
                     formData.append('annotationFiles', selectedServerFile.value)
@@ -429,7 +496,7 @@ const app = createApp({
                 }
 
                 const response = await axios.post('/api/rag/build', formData, {
-                    headers: { 'Content-Type': 'multipart/form-data'}
+                    headers: { 'Content-Type': 'application/json'}
                 });
 
                 if (response.data.status === 'success') {
@@ -1496,6 +1563,12 @@ const app = createApp({
 
         // ====== 暴露到模板 ======
         return {
+            // 典形案例编辑字段
+            editForm,
+            saveField,
+            getEnKey,
+            metaEditable,
+
             // tree
             userTree,
             permEditorsTree,

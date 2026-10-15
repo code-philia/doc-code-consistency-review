@@ -5754,3 +5754,89 @@
   background: #f5f7fa;
   color: #409eff;
 }
+
+/* 代码栏标题操作区: 统一弹性布局 + 间距, 修对齐 */
+.align-tree-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: nowrap:
+  white-space: nowrap;
+}
+.align-tree-actions .el-checkbox {
+  margin-right: 0;
+  height: auto;
+}
+.align-tree-actions .el-checkbox__label { padding-left: 4px; }
+.align-tree-actions .el-button + .el-button { margin-left: 0; }
+.align-depth-input { width: 92px; }
+
+/*一键审查样式*/
+.ar-section {
+    margin-bottom: 18px;
+}
+.ar-section:last-child {
+    margin-bottom: 0;
+}
+
+.ar-section__head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 8px;
+}
+
+.ar-section__title {
+    font-size: 14px;
+    font-weight: 600;
+    color: #303133;
+    line-height: 1.4;
+}
+
+.ar-info {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: #909399;
+    color: #fff;
+    font-size: 11px;
+    font-style: normal;
+    font-family: Georgia, serif;
+    line-height: 1;
+    cursor: help;
+    user-select: none;
+}
+.ar-info:hover {
+    background: #409eff;
+}
+
+.ar-tip {
+    max-width: 200px;
+    font-size: 12px;
+    line-height: 1.6;
+    color: #606266;
+}
+.ar-tip__title {
+    margin: 0 0 4px;
+    font-weight: 600;
+    color: #303133;
+}
+.ar-tip__text {
+    margin: 0;
+}
+.ar-tip__text__title {
+    font-weight: bold;
+}
+
+.ar-extra {
+    margin-top: 8px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+}
+.ar-extra .el-input-number {
+    width: 110px;
+}
