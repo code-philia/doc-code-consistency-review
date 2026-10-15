@@ -267,7 +267,6 @@ class Converter:
             sub_text = self.parse_p_text_new(node).lstrip()
         else:
             sub_text = self.parse_p_text(node).lstrip()
-
         # 手动上传对齐文件使用 $$$$$ 标记需求起点。它包含奇数个 '$'，
         # 若直接参与下面的公式配对判断，会被误认为跨段公式并吞掉后续内容。
         manual_requirement_start_token = "__MANUAL_ALIGNMENT_REQUIREMENT_START__"
@@ -320,7 +319,6 @@ class Converter:
                         tempstr = int(col)*str(num)
                         afterinfo = "{array}{" + tempstr +"}"
                         sub_text = sub_text.replace(beforinfo,afterinfo)
-
         sub_text = sub_text.replace(manual_requirement_start_token, "$$$$$")
 
         pOutlinelevel = self.get_first_element(node,'./pPr/outlineLvl')
@@ -438,7 +436,7 @@ class Converter:
                 # 解析并转换
                 xml_string = self.convert_omml_namespaces(xml_string)
                 # print(xml_string)
-                from dwml import omml
+                from ..dwml import omml
                 xml_string = xml_string.lstrip('')
                 # tmpInfo = omml.load_string(xml_string)
                 try:
@@ -540,7 +538,19 @@ class Converter:
                     continue
                 self.emit_image(of, id)
             elif tag_name == "pict":
-                print("<{tag_name}>", end="", file=of)
+                imagedata = self.get_first_element(child, ".//imagedata")
+                if imagedata is None:
+                    print("[parse_r]", tag_name)
+                    continue
+                id = imagedata.attrib.get("id") or imagedata.attrib.get(
+                    "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+                )
+                if id is None:
+                    print("[parse_r]", tag_name)
+                    continue
+                self.emit_image(of, id)
+
+                # print("<{tag_name}>", end="", file=of)
             elif tag_name == "oMath":
                 ss = 0
                 #如果是公式，该如何处理
@@ -552,7 +562,7 @@ class Converter:
                 # 解析并转换
                 xml_string = self.convert_omml_namespaces(xml_string)
                 # print(xml_string)
-                from dwml import omml
+                from ..dwml import omml
                 xml_string = xml_string.lstrip('')
                 # tmpInfo = omml.load_string(xml_string)
                 try:

@@ -1,3 +1,6 @@
+import platform
+import sys
+
 from .docx2md import do_convert
 
 import zipfile
@@ -8,6 +11,14 @@ import os
 import xml.etree.ElementTree as ET
 from .docx2tex.mathtype_docx2latex import convert_docx
 from pathlib import Path
+import subprocess
+import json
+import logging
+
+logger = logging.getLogger(__name__)
+# WORKER_SCRIPT = os.path.join(os.path.dirname(__file__), "mtef_worker.py")
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..",))
+
 
 def convertDocToMarkdown(filePath, targetFolder, parseDocMethod):
     fileName = os.path.basename(filePath)
@@ -100,22 +111,34 @@ def parseMathtype(file_path, saved_dir):
                 if filename.startswith('word/embeddings/') and filename.endswith(('.bin')):
                     # 解析嵌入文件
                     object_latex_map[filename] = ''
-                    mtef, err = MTEF.OpenBytes(content)
-                    if mtef:
+                    latex_str = safe_parse_mtef(content, timeout=3)
+                    if latex_str:
                         try:
-                            latex_str = mtef.Translate()
                             tostr = latex_str
-                            # print(latex_str)
-                            # tostr = tostr.replace('\\begin{align}','\\begin{aligned}').\
-                            #     replace('\\end{align}','\\end{aligned}').\
-                            #     replace('>','\\gt').replace('<','\\lt')
-                            # print(tostr)
-                            # 替换嵌入文件为 LaTeX 字符串
                             file_dict[filename] = tostr.encode('utf-8')
                             filename = filename.replace('word/', '')
                             object_latex_map[filename] = latex_str
                         except Exception as e:
                             print(f'错误，原因是：{str(e)}')
+
+                    # 原方法卡死进程，服务器会卡死
+                    # mtef, err = MTEF.OpenBytes(content)
+                    # if mtef:
+                    #     try:
+                    #         latex_str = mtef.Translate()
+                    #         tostr = latex_str
+
+                    #         # print(latex_str)
+                    #         # tostr = tostr.replace('\\begin{align}','\\begin{aligned}').\
+                    #         #     replace('\\end{align}','\\end{aligned}').\
+                    #         #     replace('>','\\gt').replace('<','\\lt')
+                    #         # print(tostr)
+                    #         # 替换嵌入文件为 LaTeX 字符串
+                    #         file_dict[filename] = tostr.encode('utf-8')
+                    #         filename = filename.replace('word/', '')
+                    #         object_latex_map[filename] = latex_str
+                    #     except Exception as e:
+                    #         print(f'错误，原因是：{str(e)}')
 
             # 修改 document.xml 文件
             document_xml = file_dict['word/document.xml']
@@ -155,6 +178,45 @@ def parseMathtype(file_path, saved_dir):
             
     except Exception as e:
         print(f"word文档 mathtype提取失败！，错误原因是：{str(e)}")
+
+
+def safe_parse_mtef(content: bytes, timeout: int = 3) -> str:
+    """
+    content: 二进制的解析内容
+    timeout: 超时时间 默认3s 超过进程自动kill
+
+    独立沙箱进程调用MTEF,如果特殊文件卡死，自动关闭，不影响服务器
+
+    return: str
+    """
+    if not content:
+        return ""
+
+    try:
+        process = subprocess.run(
+            [sys.executable, "-m", "doc2md.mtef_worker"],
+            input=content,
+            capture_output=True,
+            cwd=PROJECT_ROOT,
+            start_new_session=True,
+            timeout=timeout,
+        )
+
+        if process.returncode == 0:
+            result = json.loads(process.stdout.decode('utf-8'))
+            if result.get("success"):
+                return result.get('latex') or ""
+            else:
+                logger.warning(f"MTEF解析失败：{result.get('error')}")
+        else:
+            logger.error(f"MTEF Worker 异常退出：{process.stderr.decode('utf-8')}")
+    except subprocess.TimeoutExpired:
+        logger.error("MTEF解析死循环，已超时强制终止！")
+    except Exception as e:
+        logger.error(f"MTEF调用异常：{e}")
+
+    return ""
+
 
 if __name__ == '__main__':
     filePath = '/data03/A版.docx'
