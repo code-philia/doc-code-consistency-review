@@ -1116,7 +1116,6 @@ def gen_requirement_task(self, alignments, total, generated, model_type):
         )
         logger.error(f"需求反生成失败:{str(e)}", exc_info=True)
 
-
 @celery.task(bind=True)
 def export_result_task(self, template_path, project_id, project_path, export_prompt, docx_path):
     try:
@@ -1181,7 +1180,6 @@ def export_result_task(self, template_path, project_id, project_path, export_pro
 # 结果导出专用 根据详情视图功能获取函数入口信息
 def get_func_name_for_export_project_results(project_path, project_id, file, start_line, end_line, content):
     max_depth = max(1, min(_safe_int(3), 8))
-
     resolved_project_id = resolve_project_id(project_path, project_id)
     function_id = resolve_code_block_to_function(
         project_path,
@@ -1233,8 +1231,7 @@ def get_func_name_for_export_project_results(project_path, project_id, file, sta
         func_list = get_elements_until_same(parse_func_list)
 
     return func_list
-
-
+        
 @celery.task(bind=True)
 def export_issues_task(self, data, docx_path):
     db = get_db_celery()
@@ -1461,7 +1458,7 @@ def upload_files_task(self, project_path, file_type, parseDocMethod, temp_files,
         # ===== 加锁：同一项目同一时刻只有一个任务在处理 =====
         # timeout：锁最长持有时间，防任务崩溃锁永远不释放（按你最坏的处理时长估，宁大勿小）
         # blocking_timeout：排队最长等待时间，超时就抛异常放弃
-        with redis_client.lock(lock_key, timeout=7200, blocking_timeout=7200):
+        with redis_client.lock(lock_key, timeout=3600, blocking_timeout=3600):
             # ===== 真正动共享资源（metadata.json、项目目录）的部分才放锁里 =====
             do_upload_files_logic(project_path, file_type, files, parseDocMethod, model_type, task=self)
         # with 结束自动释放锁
