@@ -208,6 +208,8 @@ const app = createApp({
         const callGraphDepth = ref(3);
         const callGraphLoading = ref(false);
         const callGraphError = ref('');
+        const callGraphWarnings = ref([]);
+        const detailCallGraphWarnings = ref([]);
         const callGraphMermaid = ref('');
         const callGraphPreviewItems = ref([]);
         const callGraphResolvedCodeRanges = ref([]);
@@ -3868,28 +3870,32 @@ const app = createApp({
           dialogParseDocMethodVisible.value = false;
         };
         
+        const manualImportReportVisible = ref(false);
+        const manualImportReport = ref({ summary: {}, failures: [], message: '' });
+        const manualImportFailurePage = ref(1);
+        const manualImportCurrentFailure = computed(() =>
+            manualImportReport.value.failures[manualImportFailurePage.value - 1] || null);
+        const manualImportStageLabels = {
+            parse: '标记解析', locate: '需求原文定位', code_match: '入口函数匹配',
+            code_source: '代码文件读取', database: '数据库保存', upload: '文件上传或转换'
+        };
+        const showManualImportReport = (data, fallbackMessage = '') => {
+            const failures = Array.isArray(data?.failures) ? data.failures.slice() : [];
+            if (!failures.length && fallbackMessage) {
+                failures.push({ title: '文件未能导入', stage: 'upload', message: fallbackMessage,
+                    requested_functions: [], content: '' });
+            }
+            manualImportReport.value = {
+                summary: data?.summary || {}, failures,
+                message: data?.message || fallbackMessage || '导入完成，请查看未导入条目。'
+            };
+            manualImportFailurePage.value = 1;
+            manualImportReportVisible.value = true;
+        };
         const uploadManualAlignmentFile = async () => {
           try {
-            const projectId = new URLSearchParams(window.location.search).get('project_id') || '';
-            const commonParams = {
-              projectPath: projectPath.value,
-              project_id: projectId,
-              page: 1,
-              page_size: 1
-            };
-            const codeResponse = await axios.get('/api/get-code-blocks', { params: commonParams });
-            const missingParts = [];
-            if (Number(codeResponse.data.total || 0) === 0) missingParts.push('代码分解');
-            if (missingParts.length > 0) {
-              ElMessage.warning(`请先完成${missingParts.join('和')}，再上传对齐文件`);
-              return;
-            }
-          } catch (error) {
-            console.warn('上传对齐文件前置检查失败，将由服务端继续校验：', error);
-          }
-          try {
             await ElMessageBox.confirm(
-              '上传文件仅用于提取对齐关系，不会加入项目文件列表。标记内容将定位到已上传的需求原文；无需提前进行需求分解。仅替换原文范围重叠的关系并清理其问题单，其他数据保留。是否继续？',
+              '上传文件仅用于提取对齐关系，不会加入项目文件列表。标记内容将定位到已上传的需求原文；无需提前进行需求分解。可识别的关系将正常导入；失败条目会列入结果弹框。仅替换成功条目对应的重叠关系并清理其问题单，其他数据保留。是否继续？',
               '增量导入对齐关系',
               {
                 confirmButtonText: '继续上传',
@@ -3933,7 +3939,7 @@ const app = createApp({
                 timeout: 120000
               });
               if (response.data.status !== 'success') {
-                ElMessage.error(response.data.message || '上传对齐文件失败');
+                showManualImportReport(response.data, response.data.message || '上传对齐文件失败');
                 return;
               }
               const summary = response.data.summary || {};
@@ -3947,28 +3953,32 @@ const app = createApp({
               alignType.value = 'req2code';
               viewMode.value = 'all';
               alignmentPage.value = 1;
-              await fetchProjectMetadata();
-              await fetchAllAlignments();
-              await fetchAlignments();
-              await fetchAlignmentSidebarPage();
-              await fetchSidebarBlocksPage(true);
-              await refreshStatsData({ silent: true });
-              ElMessage.success({
-                message: `对齐文件解析完成！${summaryText}`,
-                duration: 6000,
-                showClose: true
-              });
-            } catch (error) {
-              if (error.response?.data?.code === 'DECOMPOSITION_REQUIRED') {
-                ElMessage.warning({
-                  message: error.response.data.message || '请先完成代码分解，再上传对齐文件',
-                  duration: 6000,
-                  showClose: true
-                });
-                return;
+              const hasFailures = Array.isArray(response.data.failures) && response.data.failures.length > 0;
+              // Present a durable report even if a later list refresh fails.
+              if (hasFailures) showManualImportReport(response.data);
+              try {
+                if (Number(summary.generated_alignments || 0) > 0) {
+                  await fetchProjectMetadata();
+                  await fetchAllAlignments();
+                  await fetchAlignments();
+                  await fetchAlignmentSidebarPage();
+                  await fetchSidebarBlocksPage(true);
+                  await refreshStatsData({ silent: true });
+                }
+              } catch (refreshError) {
+                console.warn('对齐已保存，刷新列表失败：', refreshError);
+                if (!hasFailures) {
+                  showManualImportReport({ ...response.data,
+                    message: '关系已保存，但列表刷新失败。请刷新页面查看已保存结果。' });
+                }
               }
-              const message = error.response?.data?.message || error.message || '未知错误';
-              ElMessage.error(`上传对齐文件失败：${message}`);
+              if (!hasFailures && !manualImportReportVisible.value) {
+                ElMessage.success({ message: `对齐文件解析完成！${summaryText}`, duration: 6000, showClose: true });
+              }
+            } catch (error) {
+              const data = error.response?.data;
+              const message = data?.message || error.message || '未知错误';
+              showManualImportReport(data, `上传对齐文件失败：${message}`);
             } finally {
               loading.close();
             }
@@ -6694,6 +6704,7 @@ const app = createApp({
             }
 
             callGraphLoading.value = true;
+            callGraphWarnings.value = [];
             callGraphError.value = '';
             try {
                 const urlParams = new URLSearchParams(window.location.search);
@@ -6721,6 +6732,7 @@ const app = createApp({
                     callGraphResolvedCodeRanges.value = [];
                     return;
                 }
+                callGraphWarnings.value = response.data.warnings || [];
                 const previews = Array.isArray(response.data.previews) ? response.data.previews : [];
                 callGraphCenterBlock.value = response.data.center_block || null;
                 callGraphCenterFunction.value = response.data.center_function || null;
@@ -9886,6 +9898,7 @@ const app = createApp({
         const clearDetailCallGraphState = () => {
             detailCallGraphLoading.value = false;
             detailCallGraphError.value = '';
+            detailCallGraphWarnings.value = [];
             detailCallGraphMermaid.value = '';
             detailCallGraphFunction.value = null;
             detailCallGraphZoom.value = 1;
@@ -10027,6 +10040,7 @@ const app = createApp({
                     return;
                 }
 
+                detailCallGraphWarnings.value = response.data.warnings || [];
                 const previews = Array.isArray(response.data.previews) ? response.data.previews : [];
                 const mermaidCode = previews[0]?.mermaid_code || response.data.mermaid_code || '';
                 detailCallGraphFunction.value = response.data.center_function || null;
@@ -11954,6 +11968,9 @@ const app = createApp({
          * 暴露到模板
          ***********************/
         return {
+            manualImportReportVisible, manualImportReport, manualImportFailurePage,
+            manualImportCurrentFailure, manualImportStageLabels,
+            callGraphWarnings, detailCallGraphWarnings,
             // 对齐块搜索
             alignmentSearchKeyword, showAlignmentSearch, toggleAlignmentSearch, showDocSearch, toggleDocSearch,
             showCodeSearch, toggleCodeSearch, handleAlignmentSearch,

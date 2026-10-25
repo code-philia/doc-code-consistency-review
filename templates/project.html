@@ -1892,6 +1892,63 @@
           </template>
         </el-dialog>
 
+        <el-dialog v-model="manualImportReportVisible" title="对齐文件导入结果"
+            class="manual-import-report" width="900px" top="5vh" append-to-body
+            :close-on-click-modal="false" :close-on-press-escape="false" :show-close="true">
+            <div class="manual-import-report__summary">
+                <div class="manual-import-report__count">
+                    <span>成功导入 <strong>${ manualImportReport.summary.generated_alignments || 0 }</strong> 条</span>
+                    <span class="manual-import-report__failed-count">未导入 <strong>${ manualImportReport.failures.length }</strong> 条</span>
+                </div>
+                <p v-if="manualImportReport.summary.generated_alignments > 0">成功导入的关系已保存，以下条目未导入。</p>
+                <p v-else>本次未建立新的对齐关系，请查看以下原因并修正后重试。</p>
+            </div>
+            <div v-if="manualImportCurrentFailure" class="manual-import-report__detail" :key="manualImportFailurePage">
+                <div class="manual-import-report__item-heading">
+                    <span>原始第 ${ manualImportCurrentFailure.index || '—' } 条</span>
+                    <span>${ manualImportFailurePage } / ${ manualImportReport.failures.length }</span>
+                </div>
+                <h3 class="manual-import-report__item-title">${ manualImportCurrentFailure.title }</h3>
+                <dl class="manual-import-report__fields">
+                    <dt>入口函数</dt>
+                    <dd class="manual-import-report__functions">${ (manualImportCurrentFailure.requested_functions || []).join('、') || '未识别到入口函数' }</dd>
+                    <dt>失败阶段</dt>
+                    <dd>${ manualImportStageLabels[manualImportCurrentFailure.stage] || manualImportCurrentFailure.stage }</dd>
+                    <dt v-if="manualImportCurrentFailure.source_filename">需求文件</dt>
+                    <dd v-if="manualImportCurrentFailure.source_filename">${ manualImportCurrentFailure.source_filename }</dd>
+                </dl>
+                <div class="manual-import-report__reason" role="status">
+                    <strong>未导入原因</strong>
+                    <p>${ manualImportCurrentFailure.message || manualImportReport.message }</p>
+                </div>
+                <div v-if="manualImportCurrentFailure.content" class="manual-import-report__excerpt">
+                    <h4>标记内的需求内容</h4>
+                    <el-input type="textarea" :rows="6" readonly resize="none"
+                        aria-label="未导入的需求内容" :model-value="manualImportCurrentFailure.content"></el-input>
+                </div>
+                <div v-if="manualImportCurrentFailure.candidates?.length" class="manual-import-report__candidates">
+                    <h4>原文候选位置</h4>
+                    <p>请补充上下文以唯一定位。</p>
+                    <ul><li v-for="(candidate, index) in manualImportCurrentFailure.candidates" :key="index">
+                        ${ candidate.filename }：字符 ${ candidate.start }–${ candidate.end }
+                    </li></ul>
+                </div>
+                <p v-if="manualImportCurrentFailure.unreadable_documents?.length" class="manual-import-report__unreadable">
+                    未能读取的需求文件：${ manualImportCurrentFailure.unreadable_documents.join('、') }
+                </p>
+            </div>
+            <p v-else class="manual-import-report__notice">${ manualImportReport.message }</p>
+            <template #footer>
+                <div class="manual-import-report__footer">
+                    <el-pagination v-if="manualImportReport.failures.length" v-model:current-page="manualImportFailurePage"
+                        :page-size="1" :pager-count="5" :total="manualImportReport.failures.length"
+                        layout="prev, pager, next" small></el-pagination>
+                    <span v-else></span>
+                    <el-button type="primary" @click="manualImportReportVisible = false">我已了解，关闭</el-button>
+                </div>
+            </template>
+        </el-dialog>
+
         <!-- 审查提示词设置弹窗 -->
         <el-dialog
             v-model="showReviewPromptDialog"
@@ -2190,6 +2247,10 @@
                             <span v-if="detailCallGraphLoading" class="detail-panel-status">加载中...</span>
                             <span v-else-if="!detailCallGraphError && detailCallGraphMermaid" class="detail-panel-status detail-panel-status--ready">已加载</span>
                         </div>
+                        <el-alert v-if="detailCallGraphWarnings.length" type="warning" :closable="false"
+                            title="部分函数的代码不可用，已保留其余可用的调用关系。">
+                            <ul><li v-for="(warning, index) in detailCallGraphWarnings" :key="index">${ warning.message }</li></ul>
+                        </el-alert>
                         <div v-if="detailCallGraphError" class="detail-callgraph-message detail-callgraph-message--error">
                             ${ detailCallGraphError }
                         </div>
@@ -2538,6 +2599,10 @@
                                     </el-button-group>
                                 </div>
                             </div>
+                            <el-alert v-if="callGraphWarnings.length" type="warning" :closable="false"
+                                title="部分函数的代码不可用，已保留其余可用的调用关系。">
+                                <ul><li v-for="(warning, index) in callGraphWarnings" :key="index">${ warning.message }</li></ul>
+                            </el-alert>
                             <div v-if="callGraphError" class="call-graph-preview-message call-graph-preview-message--error">
                                 ${ callGraphError }
                             </div>

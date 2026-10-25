@@ -5845,3 +5845,72 @@
 .content-text-code {
   position: relative; /* 保证高亮滚动定位准确 */
 }
+/* Import report: keep explicit close controls visible at every viewport size. */
+.manual-import-report.el-dialog {
+    display: flex;
+    flex-direction: column;
+    width: min(900px, calc(100vw - 32px));
+    max-width: calc(100vw - 32px);
+    max-height: 90vh;
+    max-height: 90dvh;
+    padding: 0;
+    overflow: hidden;
+    border-radius: 12px;
+    box-sizing: border-box;
+    color: #263445;
+}
+.manual-import-report .el-dialog__header {
+    flex-shrink: 0;
+    padding: 20px 56px 20px 24px;
+    margin: 0;
+    background: #fff;
+}
+.manual-import-report .el-dialog__title { font-size: 20px; color: #203047; }
+.manual-import-report .el-dialog__headerbtn { top: 12px; right: 12px; }
+.manual-import-report .el-dialog__headerbtn .el-dialog__close { color: #64748b; }
+.manual-import-report .el-dialog__headerbtn:hover .el-dialog__close { color: #2563eb; }
+.manual-import-report .el-dialog__body {
+    min-height: 0;
+    padding: 20px 24px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    color: #344256;
+    font-size: 14px;
+    line-height: 1.6;
+}
+.manual-import-report__summary {
+    padding: 14px 18px;
+    margin-bottom: 20px;
+    border: 1px solid #e3e9f0;
+    border-radius: 8px;
+    background: #f6f8fb;
+}
+.manual-import-report__count { display: flex; flex-wrap: wrap; gap: 12px 28px; color: #28724f; }
+.manual-import-report__count strong { margin: 0 4px; font-size: 22px; font-variant-numeric: tabular-nums; }
+.manual-import-report__failed-count { color: #ac5919; }
+.manual-import-report__summary p { margin: 6px 0 0; color: #657287; font-size: 13px; }
+.manual-import-report__detail { overflow-wrap: anywhere; }
+.manual-import-report__item-heading { display: flex; justify-content: space-between; gap: 16px; color: #738095; font-size: 12px; }
+.manual-import-report__item-title { margin: 6px 0 16px; font-size: 17px; line-height: 1.5; color: #203047; }
+.manual-import-report__fields { display: grid; grid-template-columns: 88px minmax(0, 1fr); margin: 0; border-top: 1px solid #e8edf3; }
+.manual-import-report__fields dt, .manual-import-report__fields dd { margin: 0; padding: 10px 0; border-bottom: 1px solid #e8edf3; }
+.manual-import-report__fields dt { color: #748196; font-weight: 400; }
+.manual-import-report__fields dd { color: #344256; }
+.manual-import-report__functions { font-family: ui-monospace, Consolas, monospace; }
+.manual-import-report__reason { margin: 16px 0; padding: 12px 16px; border-left: 3px solid #e3a348; border-radius: 4px; background: #fff9ef; color: #87531e; }
+.manual-import-report__reason strong { font-size: 13px; }
+.manual-import-report__reason p { margin: 4px 0 0; }
+.manual-import-report h4 { margin: 16px 0 8px; font-size: 13px; font-weight: 600; color: #526177; }
+.manual-import-report .el-textarea__inner { padding: 12px 14px; color: #526177; background: #fafbfd; font-size: 13px; line-height: 1.7; }
+.manual-import-report__candidates p, .manual-import-report__unreadable { color: #738095; font-size: 13px; }
+.manual-import-report__candidates ul { padding-left: 20px; }
+.manual-import-report .el-dialog__footer { flex-shrink: 0; padding: 14px 24px; background: #fff; }
+.manual-import-report__footer { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+.manual-import-report__footer .el-pagination { padding: 0; }
+.manual-import-report__footer .el-button { margin-left: auto; }
+@media (max-width: 540px) {
+    .manual-import-report .el-dialog__header { padding-left: 16px; }
+    .manual-import-report .el-dialog__body { padding: 16px; }
+    .manual-import-report .el-dialog__footer { padding: 12px 16px; }
+    .manual-import-report__fields { grid-template-columns: 72px minmax(0, 1fr); }
+}

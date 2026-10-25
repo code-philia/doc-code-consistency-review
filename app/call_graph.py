@@ -706,19 +706,17 @@ def query_multiple_function_graphs(
     unique_function_ids = _dedupe_preserve_order(list(function_ids))
     previews: List[Dict[str, object]] = []
     all_code_ranges: List[Sequence[Dict[str, object]]] = []
+    warnings = []
     for function_id in unique_function_ids:
-        preview = query_function_graph(
-            project_path,
-            function_id,
-            max_depth=max_depth,
-            direction=direction,
-        )
+        try:
+            preview = query_function_graph(project_path, function_id, max_depth=max_depth, direction=direction)
+        except (OSError, ValueError, UnicodeError) as exc:
+            warnings.append({'function_id': function_id, 'message': str(exc)})
+            continue
         previews.append(_build_preview_item(preview))
-        all_code_ranges.append(preview.get("code_ranges") or [])
-    return {
-        "previews": previews,
-        "code_ranges": _merge_code_ranges(all_code_ranges),
-    }
+        all_code_ranges.append(preview.get('code_ranges') or [])
+        warnings.extend(preview.get('warnings') or [])
+    return {'previews': previews, 'code_ranges': _merge_code_ranges(all_code_ranges), 'warnings': warnings}
 
 
 def query_function_graph(
@@ -749,11 +747,21 @@ def query_function_graph(
     project_id = get_project_id_by_path(project_path)
     code_ranges = []
     seen_ranges = set()
+    warnings, available_nodes = [], []
+    root_id = result['query']['root_function_id']
     for node in nodes:
-        block = _find_best_block_for_function(project_path, project_id, node)
-        if not block:
-            block = _function_to_block_like(project_path, node)
-        normalized_range = _normalize_code_block_range(project_path, block)
+        try:
+            block = _find_best_block_for_function(project_path, project_id, node)
+            if not block:
+                block = _function_to_block_like(project_path, node)
+            normalized_range = _normalize_code_block_range(project_path, block)
+        except (OSError, ValueError, UnicodeError) as exc:
+            message = f"函数 {node.get('qualified_name') or node.get('name')} 的代码不可用（{node.get('file')}）：{exc}"
+            if node.get('id') == root_id:
+                raise FileNotFoundError(message) from exc
+            warnings.append({'function_id': node.get('id'), 'file': node.get('file'), 'message': message})
+            continue
+        available_nodes.append(node)
         key = (
             normalized_range["filename"],
             normalized_range["startLine"],
@@ -764,6 +772,10 @@ def query_function_graph(
         seen_ranges.add(key)
         code_ranges.append(normalized_range)
 
+    available_ids = {node['id'] for node in available_nodes}
+    nodes = available_nodes
+    edges = [(caller, callee) for caller, callee in edges if caller in available_ids and callee in available_ids]
+    reachable_ids = [identity for identity in reachable_ids if identity in available_ids]
     return {
         "root_function_id": result["query"]["root_function_id"],
         "center_function": payload["functions"][result["query"]["root_function_id"]],
@@ -779,6 +791,7 @@ def query_function_graph(
             callee_ids=callee_ids,
         ),
         "code_ranges": code_ranges,
+        'warnings': warnings,
         "max_depth": safe_depth,
         "direction": direction,
     }

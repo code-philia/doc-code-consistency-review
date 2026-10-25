@@ -139,7 +139,7 @@ class Converter:
 
         outline_lvl = style_info.get("outlineLvl")
         if outline_lvl is not None:
-            return outline_lvl + 1
+            return min(outline_lvl + 1, 6) if 0 <= outline_lvl <= 8 else None
 
         based_on = style_info.get("basedOn")
         if based_on:
@@ -320,23 +320,25 @@ class Converter:
                         afterinfo = "{array}{" + tempstr +"}"
                         sub_text = sub_text.replace(beforinfo,afterinfo)
         sub_text = sub_text.replace(manual_requirement_start_token, "$$$$$")
-        flag = False
-        pOutlinelevel = self.get_first_element(node,'./pPr/outlineLvl')
-        if pOutlinelevel is not None:
-            heading_str = pOutlinelevel.attrib.get("val","0")
+        # Word outlineLvl 9 denotes body text, not a tenth-level heading.
+        # A direct paragraph value overrides its style and is emitted only once.
+        pOutlinelevel = self.get_first_element(node, './pPr/outlineLvl')
+        direct_heading = pOutlinelevel is not None
+        heading_level = None
+        if direct_heading:
             try:
-                heading_level = int(heading_str)
-                md_tag = "#"*(heading_level + 1)
-            except ValueError:
-                md_tag = ""
-            if md_tag:
-                sub_text = f"{md_tag} {sub_text}"
-                flag = True
+                outline = int(pOutlinelevel.attrib.get('val', '9'))
+                if 0 <= outline <= 8:
+                    heading_level = min(outline + 1, 6)
+            except (TypeError, ValueError):
+                pass
 
         pStyle = self.get_first_element(node, "./pPr/pStyle")
         if pStyle is None:
             if self.in_list:
                 self.in_list = False
+            if heading_level is not None:
+                sub_text = '#' * heading_level + ' ' + sub_text
             out_p(sub_text)
             return
 
@@ -361,7 +363,8 @@ class Converter:
         # else:
         #     out_p(sub_text)
         style_id = pStyle.attrib.get("val")
-        heading_level = self.resolve_heading_level(style_id)
+        if not direct_heading:
+            heading_level = self.resolve_heading_level(style_id)
 
         if heading_level is not None:
             # of.write(("#" * heading_level) + " " + sub_text.rstrip() + "\n\n")

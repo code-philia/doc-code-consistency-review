@@ -3460,266 +3460,220 @@ def _line_ranges_overlap(a_start, a_end, b_start, b_end):
 @bp.route('/api/manual-alignments/import', methods=['POST'])
 @login_required
 def import_manual_alignments():
-    """按 DOCX 标记直接建立需求块，并匹配入口函数生成对齐关系。"""
+    """Import valid excerpt/function pairs independently and report every failure."""
     project_path = (request.form.get('projectPath') or '').strip()
     project_id = request.form.get('project_id')
     parse_doc_method = (request.form.get('parseDocMethod') or 'default').strip()
     uploaded_file = request.files.get('file')
-
     if not project_path or not os.path.isdir(project_path):
         return jsonify({'status': 'error', 'message': '项目路径无效'}), 400
-    if not uploaded_file or not uploaded_file.filename:
-        return jsonify({'status': 'error', 'message': '请选择要上传的 DOCX 文件'}), 400
-    if not uploaded_file.filename.lower().endswith('.docx'):
-        return jsonify({'status': 'error', 'message': '仅支持 .docx 文件'}), 400
+    if not uploaded_file or not uploaded_file.filename or not uploaded_file.filename.lower().endswith('.docx'):
+        return jsonify({'status': 'error', 'message': '请选择 DOCX 格式的对齐文件'}), 400
     if parse_doc_method not in ('default', 'enhanced'):
         return jsonify({'status': 'error', 'message': '无效的文档解析方式'}), 400
-
     resolved_project_id = get_project_id_by_path(project_path)
     if not resolved_project_id:
         return jsonify({'status': 'error', 'message': '找不到对应的项目'}), 404
     if project_id and _safe_int(project_id, None) != int(resolved_project_id):
         return jsonify({'status': 'error', 'message': '项目路径与项目 ID 不匹配'}), 400
 
-    # 需求边界由上传文件中的标记决定，不依赖默认需求分解。
-    # 代码仍需预先解析，以便按入口函数定位实际代码范围。
-    existing_code_blocks = get_code_blocks_by_project(project_path, resolved_project_id)
-    missing_parts = []
-    if not existing_code_blocks:
-        missing_parts.append('代码分解')
-    if missing_parts:
-        return jsonify({
-            'status': 'error',
-            'code': 'DECOMPOSITION_REQUIRED',
-            'message': f"请先完成{'和'.join(missing_parts)}，再上传对齐文件",
-            'missing': missing_parts,
-        }), 409
+    failures, details = [], []
+    summary = {
+        'parsed_alignments': 0, 'generated_alignments': 0, 'failed_alignments': 0,
+        'matched_requirement_blocks': 0, 'created_requirement_blocks': 0,
+        'matched_code_functions': 0, 'unmatched_code_functions': [],
+        'replaced_alignments': 0, 'replaced_alignment_ids': [], 'deleted_issues': 0,
+    }
 
-    source_name = os.path.basename(uploaded_file.filename.replace('\\', '/')).replace(' ', '_') or 'manual-alignment.docx'
-    source_name = source_name[-255:]
+    def fail(record, stage, reason, message, **extra):
+        failures.append({
+            'index': record.get('index'), 'title': record.get('title') or '未命名需求',
+            'content': record.get('content') or '',
+            'requested_functions': record.get('function_names') or [],
+            'source_filename': record.get('filename') or '',
+            'stage': stage, 'reason': reason, 'message': str(message), **extra,
+        })
+
+    def result():
+        failures.sort(key=lambda item: item.get('index') or 0)
+        summary['failed_alignments'] = len(failures)
+        summary['unmatched_code_functions'] = list(dict.fromkeys(summary['unmatched_code_functions']))
+        return jsonify({
+            'status': 'success', 'partial_success': bool(failures),
+            'message': f"已导入 {summary['generated_alignments']} 条，未导入 {len(failures)} 条",
+            'summary': summary, 'details': details, 'failures': failures,
+        }), 200
+
     try:
-        # 部分 WSGI 服务器暴露的 SpooledTemporaryFile 包装器没有 seekable()，
-        # python-docx/zipfile 需要标准的可随机访问二进制流。
         uploaded_file.stream.seek(0)
         uploaded_bytes = uploaded_file.stream.read()
-        # 先用原始 DOCX 校验格式，再以转换后的 Markdown 作为内容和偏移量来源。
-        parse_manual_alignment_docx(BytesIO(uploaded_bytes))
-    except (ValueError, OSError) as exc:
-        return jsonify({'status': 'error', 'message': f'解析对齐文件失败：{exc}'}), 400
-    except Exception as exc:
-        logger.exception('解析手动对齐 DOCX 失败')
-        return jsonify({'status': 'error', 'message': f'无法读取 DOCX 文件：{exc}'}), 400
-
-    try:
-        metadata_file = os.path.join(project_path, 'metadata.json')
-        with open(metadata_file, 'r', encoding='utf-8') as metadata_stream:
-            metadata = pyjson.load(metadata_stream)
-        # 导入文件仅作关系载体：在临时目录转换，不写入项目文档或元数据。
+        # Only validate the DOCX container here; malformed individual markers are
+        # collected later instead of aborting all otherwise valid requirements.
+        Document(BytesIO(uploaded_bytes))
+        with open(os.path.join(project_path, 'metadata.json'), 'r', encoding='utf-8') as stream:
+            metadata = pyjson.load(stream)
+        source_name = os.path.basename(uploaded_file.filename.replace('\\', '/')).replace(' ', '_')[-255:]
         with TemporaryDirectory(prefix='manual-alignment-') as temp_dir:
             temp_doc_repo = os.path.join(temp_dir, 'doc_repo')
             os.makedirs(temp_doc_repo)
             source_path = os.path.join(temp_doc_repo, source_name)
-            with open(source_path, 'wb') as source_stream:
-                source_stream.write(uploaded_bytes)
+            with open(source_path, 'wb') as stream:
+                stream.write(uploaded_bytes)
             convert_docfile_to_markdown(source_path, temp_doc_repo, parse_doc_method)
-            source_prefix = source_name.split('.')[0]
-            converted_path = os.path.join(temp_dir, 'doc_repo_converted', source_prefix, source_prefix + '.md')
-            converted_content = _read_text_file_with_fallback(converted_path)
-            if converted_content is None:
+            prefix = source_name.split('.')[0]
+            converted_path = os.path.join(temp_dir, 'doc_repo_converted', prefix, prefix + '.md')
+            converted = _read_text_file_with_fallback(converted_path)
+            if converted is None:
                 raise ValueError('DOCX 转 Markdown 后未生成可读取的文件')
-            converted_content = _regularize_file_content(converted_content, 'doc')
-            parsed_records = parse_manual_alignment_text(converted_content)
-
-        # 使用与文件展示相同的读取和规范化逻辑，定位到已上传的原始文档。
-        source_documents = {}
-        for filename in metadata.get('doc_files', []):
-            doc_path = _resolve_project_file_path(project_path, filename, 'doc')
-            raw = _read_text_file_with_fallback(doc_path)
-            if raw is not None:
-                source_documents[filename] = _regularize_file_content(raw, 'doc')
-        location_errors = []
-        for record in parsed_records:
-            matches = locate_requirement_excerpt(record['content'], source_documents)
-            #print(record['title'])
-            #print(record['content'])
-            #print('=============')
-            if len(matches) != 1:
-                location_errors.append({
-                    'index': record['index'], 'title': record['title'],
-                    'reason': 'not_found' if not matches else 'ambiguous',
-                    'candidates': [{key: match[key] for key in ('filename', 'start', 'end')} for match in matches],
-                })
-            else:
-                record.update(matches[0])
-        print(location_errors)
-        # if location_errors:
-            # return jsonify({
-                # 'status': 'error', 'code': 'REQUIREMENT_LOCATION_FAILED',
-                # 'message': '部分标记需求无法在已上传文档中唯一定位，请补充原文上下文后重试；未导入任何关系',
-                # 'details': location_errors,
-            # }), 409
+            records = parse_manual_alignment_text(_regularize_file_content(converted, 'doc'), errors=failures)
+        summary['parsed_alignments'] = len(records) + len(failures)
     except Exception as exc:
-        logger.exception('解析手动对齐文件或定位原文失败')
-        return jsonify({'status': 'error', 'message': f'解析对齐文件失败：{exc}'}), 400
+        logger.exception('解析手动对齐文件失败')
+        return jsonify({'status': 'error', 'message': f'解析对齐文件失败：{exc}', 'failures': failures}), 400
 
-    db = get_db()
-    cursor = db.cursor()
+    source_documents, unreadable_documents = {}, []
+    for filename in metadata.get('doc_files', []):
+        try:
+            path = _resolve_project_file_path(project_path, filename, 'doc')
+            raw = _read_text_file_with_fallback(path)
+            if raw is None:
+                raise FileNotFoundError(filename)
+            source_documents[filename] = _regularize_file_content(raw, 'doc')
+        except (OSError, ValueError, TypeError):
+            unreadable_documents.append(filename)
     try:
-        code_blocks = existing_code_blocks
-        cursor.execute(
-            'SELECT id, filename, start, end, content FROM doc_blocks WHERE project_id=%s FOR UPDATE',
-            (resolved_project_id,)
-        )
-        existing_doc_blocks = cursor.fetchall()
-        next_doc_id = max((_safe_int(row.get('id')) for row in existing_doc_blocks), default=0) + 1
-        # 仅复用内容和位置完全一致的块，不将标记范围扩大到已有块。
-        doc_block_ids = {
-            (row['filename'], row['start'], row['end'], row['content']): row['id']
-            for row in existing_doc_blocks
-        }
-
-        alignment_rows = []
-        details = []
-        created_doc_blocks = 0
-        reused_doc_blocks = 0
-        imported_doc_ranges = []
-        matched_code_functions = 0
-        unmatched_code_functions = []
-        code_source_cache = {}
-
-        for record in parsed_records:
-            block_title = record['title'][:255]
-            marked_doc = {
-                'id': next_doc_id,
-                'name': block_title,
-                'type': normalize_doc_block_type('', record['content']),
-                'filename': record['filename'],
-                'documentId': record['filename'],
-                'content': record['content'],
-                'start': record['start'],
-                'end': record['end'],
-            }
-            block_key = (record['filename'], record['start'], record['end'], record['content'])
-            if block_key in doc_block_ids:
-                marked_doc['id'] = doc_block_ids[block_key]
-                reused_doc_blocks += 1
-            else:
-                cursor.execute(
-                    'INSERT INTO doc_blocks(project_id, id, name, filename, type, content, start, end, createdAt, updatedAt) '
-                    'VALUES (%s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)',
-                    (
-                        resolved_project_id, next_doc_id, block_title, record['filename'],
-                        marked_doc['type'], record['content'], record['start'], record['end'],
-                    ),
-                )
-                doc_block_ids[block_key] = next_doc_id
-                next_doc_id += 1
-                created_doc_blocks += 1
-
-            selected_code_blocks, function_matches, unmatched_functions = match_code_blocks(
-                record['function_names'], code_blocks
-            )
-            matched_code_functions += len(function_matches)
-            unmatched_code_functions.extend(unmatched_functions)
-            doc_ranges = [as_doc_range(marked_doc)]
-            imported_doc_ranges.extend(doc_ranges)
-            # 跳转和高亮使用字符偏移；代码块表只保存行号，因此导入时一并补齐。
-            code_ranges = []
-            for block in selected_code_blocks:
-                code_filename = block.get('file') or block.get('filename') or block.get('documentId') or ''
-                if code_filename not in code_source_cache:
-                    code_file_path = _resolve_project_file_path(project_path, code_filename, 'code')
-                    raw_content = _read_text_file_with_fallback(code_file_path)
-                    code_source_cache[code_filename] = _regularize_file_content(raw_content or '', 'code')
-                code_ranges.append(as_code_range(block, code_source_cache[code_filename]))
-            alignment_id_seed = (
-                f"{resolved_project_id}:{record['filename']}:{record['start']}:{record['end']}:"
-                f"{','.join(record['function_names'])}"
-            )
-            alignment_id = 'manual_upload_' + uuid.uuid5(uuid.NAMESPACE_URL, alignment_id_seed).hex[:24]
-            alignment_rows.append((
-                alignment_id,
-                current_user.user_id,
-                resolved_project_id,
-                record['title'],
-                0,
-                '',
-                pyjson.dumps(doc_ranges, ensure_ascii=False),
-                pyjson.dumps(code_ranges, ensure_ascii=False),
-                '',
-                '',
-                0,
-                1 if code_ranges else 0,
-                'req2code',
-            ))
-            details.append({
-                'alignment_id': alignment_id,
-                'title': record['title'],
-                'requirement_block_id': marked_doc['id'],
-                'requirement_match': 'source_excerpt',
-                'source_filename': record['filename'],
-                'requested_functions': record['function_names'],
-                'matched_functions': function_matches,
-                'unmatched_functions': unmatched_functions,
-                'code_block_count': len(code_ranges),
-            })
-
-        # 同一项目内只替换需求范围重叠或导入 ID 相同的关系。
-        # 非冲突关系及其审查状态、缓存、问题单完全保留。
-        cursor.execute(
-            'SELECT id, docRanges FROM alignments WHERE project_id=%s FOR UPDATE',
-            (resolved_project_id,),
-        )
-        conflict_ids = sorted(find_conflicting_alignment_ids(
-            cursor.fetchall(), imported_doc_ranges, [row[0] for row in alignment_rows],
-        ))
-        replaced_alignments = len(conflict_ids)
-        deleted_issues = 0
-        for offset in range(0, len(conflict_ids), 500):
-            batch_ids = conflict_ids[offset:offset + 500]
-            placeholders = ','.join(['%s'] * len(batch_ids))
-            params = (resolved_project_id, *batch_ids)
-            cursor.execute(
-                f'DELETE FROM issues WHERE project_id=%s AND alignmentId IN ({placeholders})', params,
-            )
-            deleted_issues += cursor.rowcount
-            cursor.execute(
-                f'DELETE FROM alignments WHERE project_id=%s AND id IN ({placeholders})', params,
-            )
-
-        cursor.executemany(
-            '''
-            INSERT INTO alignments(id, user_id, project_id, name, isReviewed, reviewThoughts,
-                                   docRanges, codeRanges, GenReq, GenMermaid, createdAt, updatedAt,
-                                   is_code_review, is_alignment, align_type)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                    CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, %s, %s, %s)
-            ''',
-            alignment_rows,
-        )
-        db.commit()
-        unmatched_code_functions = list(dict.fromkeys(unmatched_code_functions))
-        return jsonify({
-            'status': 'success',
-            'message': f'成功生成 {len(alignment_rows)} 条对齐关系',
-            'summary': {
-                'parsed_alignments': len(parsed_records),
-                'generated_alignments': len(alignment_rows),
-                'matched_requirement_blocks': reused_doc_blocks,
-                'created_requirement_blocks': created_doc_blocks,
-                'matched_code_functions': matched_code_functions,
-                'unmatched_code_functions': unmatched_code_functions,
-                'replaced_alignments': replaced_alignments,
-                'replaced_alignment_ids': conflict_ids,
-                'deleted_issues': deleted_issues,
-            },
-            'details': details,
-        }), 200
+        code_blocks = get_code_blocks_by_project(project_path, resolved_project_id)
     except Exception as exc:
-        db.rollback()
-        logger.exception('导入手动对齐关系失败')
-        return jsonify({'status': 'error', 'message': f'生成对齐关系失败：{exc}'}), 500        
-        
+        for record in records:
+            fail(record, 'code_match', 'code_blocks_unavailable', f'读取项目代码块失败：{exc}')
+        return result()
+    ready, code_source_cache = [], {}
+    for record in records:
+        stage = 'locate'
+        try:
+            matches = locate_requirement_excerpt(record['content'], source_documents)
+            if len(matches) != 1:
+                fail(record, stage, 'not_found' if not matches else 'ambiguous',
+                     '无法在已有需求文档中找到原文' if not matches else '需求原文匹配到多个位置，请增加上下文',
+                     candidates=[{key: item[key] for key in ('filename', 'start', 'end')} for item in matches],
+                     unreadable_documents=unreadable_documents)
+                continue
+            record.update(matches[0])
+            stage = 'code_match'
+            selected, function_matches, unmatched = match_code_blocks(record['function_names'], code_blocks)
+            if unmatched or not selected:
+                summary['unmatched_code_functions'].extend(unmatched)
+                fail(record, stage, 'functions_not_found',
+                     '未找到入口函数：' + '、'.join(unmatched) if unmatched else '没有可识别的入口函数',
+                     unmatched_functions=unmatched)
+                continue
+            stage = 'code_source'
+            code_ranges = []
+            for block in selected:
+                filename = block.get('file') or block.get('filename') or block.get('documentId') or ''
+                if filename not in code_source_cache:
+                    path = _resolve_project_file_path(project_path, filename, 'code')
+                    raw = _read_text_file_with_fallback(path)
+                    if raw is None:
+                        raise FileNotFoundError(f'入口函数对应的代码文件不存在：{filename}')
+                    code_source_cache[filename] = _regularize_file_content(raw, 'code')
+                source = code_source_cache[filename]
+                code_range = as_code_range(block, source)
+                if not (1 <= code_range['startLine'] <= code_range['endLine'] <= len(source.splitlines())):
+                    raise ValueError(f'代码范围已失效：{filename} 第 {code_range["startLine"]}–{code_range["endLine"]} 行，请重新分解代码')
+                code_ranges.append(code_range)
+            ready.append((record, function_matches, code_ranges))
+        except Exception as exc:
+            logger.warning('手动导入第 %s 条在 %s 阶段失败: %s', record['index'], stage, exc)
+            fail(record, stage, 'processing_error', str(exc))
+    if not ready:
+        return result()
+
+    db = None
+    try:
+        db = get_db()
+        cursor = db.cursor()
+        cursor.execute('SELECT id, filename, start, end, content FROM doc_blocks WHERE project_id=%s FOR UPDATE', (resolved_project_id,))
+        existing_blocks = cursor.fetchall()
+        next_doc_id = max((_safe_int(item.get('id')) for item in existing_blocks), default=0) + 1
+        block_ids = {(item['filename'], item['start'], item['end'], item['content']): item['id'] for item in existing_blocks}
+        cursor.execute('SELECT id, docRanges FROM alignments WHERE project_id=%s FOR UPDATE', (resolved_project_id,))
+        existing_alignments = cursor.fetchall()
+        seen_ids = set()
+        for record, function_matches, code_ranges in ready:
+            savepoint = 'manual_import_item'
+            cursor.execute(f'SAVEPOINT {savepoint}')
+            try:
+                block_key = (record['filename'], record['start'], record['end'], record['content'])
+                reused = block_key in block_ids
+                block_id = block_ids[block_key] if reused else next_doc_id
+                marked_doc = dict(record, id=block_id, name=record['title'][:255],
+                                  type=normalize_doc_block_type('', record['content']))
+                doc_ranges = [as_doc_range(marked_doc)]
+                seed = f"{resolved_project_id}:{record['filename']}:{record['start']}:{record['end']}:{','.join(record['function_names'])}"
+                alignment_id = 'manual_upload_' + uuid.uuid5(uuid.NAMESPACE_URL, seed).hex[:24]
+                if alignment_id in seen_ids:
+                    raise ValueError('本次文件中重复标记了同一需求范围及入口函数，已保留先前成功的条目')
+                conflicts = sorted(find_conflicting_alignment_ids(existing_alignments, doc_ranges, [alignment_id]))
+                deleted_issues = 0
+                for offset in range(0, len(conflicts), 500):
+                    batch = conflicts[offset:offset + 500]
+                    placeholders = ','.join(['%s'] * len(batch))
+                    params = (resolved_project_id, *batch)
+                    cursor.execute(f'DELETE FROM issues WHERE project_id=%s AND alignmentId IN ({placeholders})', params)
+                    deleted_issues += cursor.rowcount
+                    cursor.execute(f'DELETE FROM alignments WHERE project_id=%s AND id IN ({placeholders})', params)
+                if not reused:
+                    cursor.execute(
+                        'INSERT INTO doc_blocks(project_id, id, name, filename, type, content, start, end, createdAt, updatedAt) '
+                        'VALUES (%s,%s,%s,%s,%s,%s,%s,%s,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)',
+                        (resolved_project_id, block_id, marked_doc['name'], record['filename'], marked_doc['type'],
+                         record['content'], record['start'], record['end']))
+                cursor.execute(
+                    'INSERT INTO alignments(id,user_id,project_id,name,isReviewed,reviewThoughts,docRanges,codeRanges,GenReq,GenMermaid,'
+                    'createdAt,updatedAt,is_code_review,is_alignment,align_type) '
+                    'VALUES (%s,%s,%s,%s,0,%s,%s,%s,%s,%s,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,0,1,%s)',
+                    (alignment_id, current_user.user_id, resolved_project_id, record['title'], '',
+                     pyjson.dumps(doc_ranges, ensure_ascii=False), pyjson.dumps(code_ranges, ensure_ascii=False), '', '', 'req2code'))
+                cursor.execute(f'RELEASE SAVEPOINT {savepoint}')
+            except Exception as exc:
+                cursor.execute(f'ROLLBACK TO SAVEPOINT {savepoint}')
+                cursor.execute(f'RELEASE SAVEPOINT {savepoint}')
+                logger.warning('手动导入第 %s 条写入失败: %s', record['index'], exc)
+                fail(record, 'database', 'write_failed', str(exc))
+                continue
+            # Update counters/caches only after the item's savepoint succeeds.
+            seen_ids.add(alignment_id)
+            if not reused:
+                block_ids[block_key] = block_id
+                next_doc_id += 1
+            existing_alignments = [item for item in existing_alignments if item['id'] not in conflicts]
+            summary['generated_alignments'] += 1
+            summary['matched_requirement_blocks' if reused else 'created_requirement_blocks'] += 1
+            summary['matched_code_functions'] += len(function_matches)
+            summary['replaced_alignments'] += len(conflicts)
+            summary['replaced_alignment_ids'].extend(conflicts)
+            summary['deleted_issues'] += deleted_issues
+            details.append({'index': record['index'], 'alignment_id': alignment_id, 'title': record['title'],
+                            'requirement_block_id': block_id, 'source_filename': record['filename'],
+                            'matched_functions': function_matches, 'code_block_count': len(code_ranges)})
+        db.commit()
+        return result()
+    except Exception as exc:
+        if db is not None:
+            try:
+                db.rollback()
+            except Exception:
+                logger.warning('导入事务回滚连接不可用', exc_info=True)
+        logger.exception('手动对齐导入事务失败')
+        # A connection/commit failure means none of the reported successes persisted.
+        return jsonify({'status': 'error', 'message': f'数据库事务失败，本次写入已回滚：{exc}',
+                        'failures': failures + [{'index': record['index'], 'title': record['title'],
+                        'content': record['content'], 'requested_functions': record['function_names'],
+                        'stage': 'database', 'reason': 'transaction_failed',
+                        'message': '数据库事务失败，本次写入已回滚'} for record, _, _ in ready]}), 500
+
+
 @bp.route('/project/alignments', methods=['GET'])
 def get_alignments():
     #print("request.args:", request.args)
@@ -4521,8 +4475,10 @@ def call_graph_preview():
             previews = []
             for index, item in enumerate(preview_bundle.get('previews') or []):
                 preview_item = dict(item)
-                preview_item['call_site_line'] = called_functions[index].get('call_site_line')
-                preview_item['call_site_name'] = called_functions[index].get('raw_callee')
+                root_id = (preview_item.get('root_function') or {}).get('id')
+                call_site = next((call for call in called_functions if call.get('function_id') == root_id), {})
+                preview_item['call_site_line'] = call_site.get('call_site_line')
+                preview_item['call_site_name'] = call_site.get('raw_callee')
                 previews.append(preview_item)
 
             return jsonify({
@@ -4534,6 +4490,7 @@ def call_graph_preview():
                     if not ensure_result.get('built')
                     else f'调用图已构建并生成 {len(previews)} 个预览'
                 ),
+                'warnings': preview_bundle.get('warnings') or [],
                 'center_block': selection_block,
                 'center_function': None,
                 'selection_block': selection_block,
@@ -4611,6 +4568,7 @@ def call_graph_preview():
                 'range': center_block.get('range'),
                 'codeRange': code_block_to_code_range(project_path, center_block),
             },
+            'warnings': preview.get('warnings') or [],
             'center_function': {
                 'id': preview['center_function'].get('id'),
                 'name': preview['center_function'].get('name'),
@@ -4650,6 +4608,13 @@ def call_graph_preview():
                     'reachable_function_ids': preview.get('reachable_function_ids', []),
                 }
             ],
+        })
+    except (OSError, UnicodeError) as exc:
+        logger.warning('调用图代码文件不可用: %s', exc)
+        return jsonify({
+            'status': 'error', 'code': 'CALL_GRAPH_SOURCE_UNAVAILABLE',
+            'call_graph_status': 'unavailable', 'previews': [], 'code_ranges': [],
+            'message': f'当前函数的代码文件不存在或无法读取，请恢复代码文件或重新分解代码。详情：{exc}',
         })
     except Exception as e:
         traceback.print_exc()

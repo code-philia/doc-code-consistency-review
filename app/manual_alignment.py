@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import html
 import posixpath
 import re
 import unicodedata
@@ -165,10 +166,9 @@ def parse_manual_alignment_docx(source: str | Path | BinaryIO) -> List[Dict[str,
     return parsed
 
 
-def parse_manual_alignment_text(source: str) -> List[Dict[str, Any]]:
+def parse_manual_alignment_text(source: str, errors=None) -> List[Dict[str, Any]]:
     """Parse converted Markdown so requirement content and offsets match the rendered document."""
     full_text = str(source or "")
-    requirement_matches = list(REQUIREMENT_PATTERN.finditer(full_text))
     paragraphs = []
     offset = 0
     for line in full_text.splitlines(keepends=True):
@@ -182,38 +182,47 @@ def parse_manual_alignment_text(source: str) -> List[Dict[str, Any]]:
         offset += len(line)
     parsed: List[Dict[str, Any]] = []
 
-    for index, match in enumerate(requirement_matches):
-        search_end = requirement_matches[index + 1].start() if index + 1 < len(requirement_matches) else len(full_text)
-        entry_match = ENTRY_PATTERN.search(full_text, match.end(), search_end)
-        if not entry_match:
-            raise ValueError(f"第 {index + 1} 个需求块后未找到入口函数标记 @@@@@(...)@@@@@")
-
-        function_names = _parse_function_names(entry_match.group(1))
-
-        raw_content = match.group(1)
-        leading = len(raw_content) - len(raw_content.lstrip())
-        trailing = len(raw_content) - len(raw_content.rstrip())
-        content_start = match.start(1) + leading
-        content_end = match.end(1) - trailing
+    starts = list(re.finditer(re.escape(REQUIREMENT_START), full_text))
+    for index, opening in enumerate(starts):
+        segment_end = starts[index + 1].start() if index + 1 < len(starts) else len(full_text)
+        closing = full_text.find(REQUIREMENT_END, opening.end(), segment_end)
+        entry_match = ENTRY_PATTERN.search(full_text, closing + len(REQUIREMENT_END), segment_end) if closing >= 0 else None
+        failure = None
+        if closing < 0:
+            failure = '缺少需求结束标记 &&&&&'
+            raw_content = full_text[opening.end():segment_end]
+        else:
+            raw_content = full_text[opening.end():closing]
+            if not entry_match:
+                failure = '缺少入口函数标记 @@@@@(...)@@@@@'
+        content_start = opening.end() + len(raw_content) - len(raw_content.lstrip())
+        content_end = opening.end() + len(raw_content.rstrip())
         content = full_text[content_start:content_end]
         if not content:
-            raise ValueError(f"第 {index + 1} 个需求块内容为空")
-
-        title = _resolve_requirement_title(
-            full_text, paragraphs, match.start(), content_start, content_end, content,
-        )
-
-        parsed.append({
-            "index": index + 1,
-            "title": title,
-            "content": content,
-            "start": content_start,
-            "end": content_end,
-            "function_names": function_names,
-        })
-
-    if not parsed:
-        raise ValueError("转换后的 Markdown 中未找到由 $$$$$ 和 &&&&& 包围的需求块")
+            failure = '标记内的需求内容为空'
+        function_names = _parse_function_names(entry_match.group(1)) if entry_match else []
+        title = _resolve_requirement_title(full_text, paragraphs, opening.start(), content_start, content_end, content)
+        if entry_match:
+            invalid = [name.strip() for name in re.split(r'[,，]', entry_match.group(1))
+                       if name.strip() and not FUNCTION_NAME_PATTERN.fullmatch(name.strip())]
+            if invalid:
+                failure = '入口函数名称格式无效：' + '、'.join(invalid)
+        if failure:
+            if errors is None:
+                raise ValueError(f'第 {index + 1} 个需求：{failure}')
+            errors.append({'index': index + 1, 'title': title, 'content': content,
+                           'requested_functions': function_names, 'stage': 'parse',
+                           'reason': 'invalid_markers', 'message': failure})
+            continue
+        parsed.append({'index': index + 1, 'title': title, 'content': content,
+                       'start': content_start, 'end': content_end, 'function_names': function_names})
+    if not starts:
+        message = '转换后的 Markdown 中未找到由 $$$$$ 和 &&&&& 包围的需求块'
+        if errors is None:
+            raise ValueError(message)
+        errors.append({'index': 1, 'title': '未发现需求标记', 'content': '',
+                       'requested_functions': [], 'stage': 'parse',
+                       'reason': 'missing_markers', 'message': message})
     return parsed
 
 
@@ -360,86 +369,67 @@ def as_doc_range(block: Dict[str, Any]) -> Dict[str, Any]:
     }
 
  
-def locate_requirement_excerpt(excerpt, documents):
-    """Return unique source locations, retaining original text and UI offsets.
+def normalize_excerpt_with_offsets(text):
+    """Normalize matching only; each output character maps to the untouched source."""
+    # HTML/image attributes are presentation details, never source identifiers.
+    ignored = re.compile(r'<!--[\s\S]*?-->|</?[A-Za-z][\w:-]*(?:\s[^<>]*?)?\s*/?>|!\[[^\]]*\]\([^)]*\)')
+    entities = re.compile(r'&(?:\#(?:[xX][0-9a-fA-F]+|[0-9]+)|[A-Za-z][A-Za-z0-9]+);')
+    # Legacy conversion sometimes emits '?' in place of D/Delta for pulse DN_Ax.
+    # Canonicalize only these instrument identifiers; never discard arbitrary D.
+    pulse = re.compile(r'(?:D|Δ|∆|\?|\ufffd|\\(?:Delta|triangle))(?=\s*N(?:_?\{)?[AG][xyz])')
+    chars, offsets = [], []
+    invisible = {'\u200b', '\ufeff', '\u200c', '\u200d', '\u00ad'}
+    index = 0
+    while index < len(text):
+        skip = ignored.match(text, index)
+        if skip:
+            index = skip.end()
+            continue
+        symbol = pulse.match(text, index)
+        entity = entities.match(text, index)
+        if symbol:
+            token, end = 'D', symbol.end()
+        elif entity:
+            token, end = html.unescape(entity.group()), entity.end()
+            if token in {'Δ', '∆'} and re.match(r'\s*N(?:_?\{)?[AG][xyz]', text[end:]):
+                token = 'D'
+        else:
+            token, end = text[index], index + 1
+        for value in unicodedata.normalize('NFKC', token):
+            if value.isspace() or value in '#*`_' or value in invisible or value == '?':
+                continue
+            chars.append('Δ' if value == '∆' else value)
+            offsets.append(index)
+        index = end
+    return ''.join(chars), offsets
 
-    Markdown decoration and whitespace may change during DOCX conversion. Match
-    their normalized forms with a character map, never a similarity threshold.
-    Multiple occurrences remain ambiguous instead of silently choosing one.
-    """
-    # def normalized(text):
-        # chars, offsets = [], []
-        # for offset, char in enumerate(text):
-            # for value in unicodedata.normalize('NFKC', char):
-                # if not value.isspace() and value not in '#*`_':
-                    # chars.append(value)
-                    # offsets.append(offset)
-        # return ''.join(chars), offsets
-    def normalized(text):
-        chars, offsets = [], []
-        invisible_chars = {'\u200b', '\ufeff', '\u200c', '\u200d', '\u00ad'}
-        
-        # 定义 Delta 符号的变体
-        delta_variants = {
-            '\u2206',  # INCREMENT (∆)
-            '\u0394',  # GREEK CAPITAL LETTER DELTA (Δ)
-        }
-        
-        # 定义 OCR 乱码问号
-        noise_chars = {'?'} 
-        
-        for offset, char in enumerate(text):
-            for value in unicodedata.normalize('NFKC', char):
-                # 1. 剔除空白、Markdown、零宽字符
-                if value.isspace() or value in '#*`_' or value in invisible_chars:
-                    continue
-                
-                # 2. 剔除 OCR 乱码问号
-                if value in noise_chars:
-                    continue
-                
-                # 3. 【关键修改】直接移除 Delta 符号，而不是替换
-                # 因为 content 中可能缺失了 Delta，替换会导致 wanted 多出一个字符
-                if value in delta_variants:
-                    continue
-                
-                chars.append(value)
-                offsets.append(offset)
-        return ''.join(chars), offsets
-            
-    # 先移除 HTML 标签
-    excerpt = re.sub(r'<[^>]+>', '', excerpt) # 移除所有 HTML 标签，不仅仅是 img
-    wanted, _ = normalized(excerpt)
+
+def locate_requirement_excerpt(excerpt, documents):
+    """Find exact normalized excerpts while retaining original HTML and offsets."""
+    wanted, _ = normalize_excerpt_with_offsets(excerpt)
     if not wanted:
         return []
     matches = []
-    #wanted = re.sub(r'<img[^>]*>', '', wanted) # 去除<imgsrc="media/image1.png"id="1">格式的文本，保证find函数不受影响
     for filename, content in documents.items():
-        content = re.sub(r'<[^>]+>', '', content)
-        haystack, offsets = normalized(content)
+        haystack, offsets = normalize_excerpt_with_offsets(content)
         start = haystack.find(wanted)
-        #print(wanted)
-        #print(haystack)
-        #print(start)
-        #print('======================')
         while start >= 0:
             source_start = offsets[start]
-            source_end = offsets[start + len(wanted) - 1] + 1
+            last_offset = offsets[start + len(wanted) - 1]
+            entity = re.match(r'&(?:#[xX][0-9a-fA-F]+|#[0-9]+|[A-Za-z][A-Za-z0-9]+);', content[last_offset:])
+            source_end = last_offset + (len(entity.group()) if entity else 1)
             # Include source Markdown delimiters so the selected excerpt remains
             # well formed even when Word represents formatting with styled runs.
             while source_start > 0 and content[source_start - 1] in '*`_':
                 source_start -= 1
             line_start = content.rfind('\n', 0, source_start) + 1
-            #if re.fullmatch(r'[ \t]{0,3}#{1,6}[ \t]+', content[line_start:source_start]):
-            if re.match(r'[ \t]{0,3}#{1,6}[ \t]+', content[line_start:]):
+            if re.fullmatch(r'[ \t]{0,3}#{1,6}[ \t]+', content[line_start:source_start]):
                 source_start = line_start
             while source_end < len(content) and content[source_end] in '*`_':
                 source_end += 1
             # Retain a Markdown heading/decoration immediately around the text,
             # when the excerpt itself includes that decoration.
             exact = content.find(excerpt)
-            #print(content)
-            #print("==========")
             if exact >= 0 and exact <= source_start and exact + len(excerpt) >= source_end:
                 source_start, source_end = exact, exact + len(excerpt)
             matches.append({
@@ -448,9 +438,6 @@ def locate_requirement_excerpt(excerpt, documents):
                 'content': content[source_start:source_end],
             })
             start = haystack.find(wanted, start + 1)
-            #print(content)
-            #print(matches)
-            #print('======================')
     return matches
 
 
