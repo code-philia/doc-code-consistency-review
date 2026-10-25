@@ -5840,3 +5840,8 @@
 .ar-extra .el-input-number {
     width: 110px;
 }
+
+.doc-content-scroll,
+.content-text-code {
+  position: relative; /* 保证高亮滚动定位准确 */
+}

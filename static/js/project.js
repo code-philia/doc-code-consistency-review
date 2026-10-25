@@ -971,7 +971,8 @@ const app = createApp({
                         selected_code_file: selectedCodeFile.value || '',
                         status_filters: statusFilters.value.join(','),
                         include_code_review: alignType.value === 'code2req' ? 'reviewed_only' : 0,
-                        align_type: alignType.value
+                        align_type: alignType.value,
+                        keyword: alignmentSearchKeyword.value
                     }
                 });
 
@@ -988,6 +989,19 @@ const app = createApp({
                 sidebarAlignmentItems.value = [];
                 alignmentTotal.value = 0;
             }
+        };
+
+        // 搜索对齐数据
+        const alignmentSearchKeyword = ref('');
+        let alignmentSearchTimer = null;
+
+        // 输入防抖 300ms, 自动搜索
+        const handleAlignmentSearch = () => {
+          clearTimeout(alignmentSearchTimer);
+          alignmentsSearchTimer = setTimeout(() => {
+            alignmentPage.value = 1; // 搜索时回到第一页
+            fetchAlignmentSidebarPage();
+          }, 300);
         };
 
         const alignHandleSizeChange = (val) => {
@@ -2073,6 +2087,288 @@ const app = createApp({
             await nextTick();
             await loadAndRenderCodeBlocks(false);
         };
+
+        // ========== 通用高亮函数：currentIdx 为当前命中的序号（页内） ==========
+        const highlightKeywordInContainer = (containerSelector, keyword, markClass, currentIdx = 0) => {
+          const container = document.querySelector(containerSelector);
+          if (!container || !keyword) return 0;
+
+          // 清除旧高亮
+          container.querySelectorAll(`mark.${markClass}`).forEach((m) => {
+            m.replaceWith(document.createTextNode(m.textContent));
+          });
+          container.normalize();
+
+          const escaped = keyword.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const regex = new RegExp(`(${escaped})`, 'gi');
+          const marks = [];
+
+          // 只遍历文本节点，避免被标签/行号隔断
+          const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+          const textNodes = [];
+          while (walker.nextNode()) {
+            if (regex.test(walker.currentNode.nodeValue)) textNodes.push(walker.currentNode);
+            regex.lastIndex = 0;
+          }
+
+          for (const node of textNodes) {
+            const frag = document.createDocumentFragment();
+            let last = 0;
+            node.nodeValue.replace(regex, (match, g1, offset) => {
+              frag.appendChild(document.createTextNode(node.nodeValue.slice(last, offset)));
+              const mark = document.createElement('mark');
+              mark.className = markClass;
+              mark.style.background = '#ffe58f';
+              mark.textContent = g1;
+              frag.appendChild(mark);
+              marks.push(mark);
+              last = offset + g1.length;
+            });
+            frag.appendChild(document.createTextNode(node.nodeValue.slice(last)));
+            node.replaceWith(frag);
+          }
+
+          // 滚动到当前处，当前处用深色标出
+          const target = marks[currentIdx] || marks[0];
+          if (target) {
+            const containerRect = container.getBoundingClientRect();
+            const targetRect = target.getBoundingClientRect();
+            container.scrollTop = container.scrollTop + (targetRect.top - containerRect.top) - container.clientHeight / 3;
+            target.style.background = '#ffa940';
+          }
+          return marks.length;
+        };
+
+        // ========== doc 搜索 ==========
+        const docSearchKeyword = ref('');
+        const docSearching = ref(false);
+        const docSearchHits = ref([]); // [{page, count}]
+        const docHitIndex = ref(-1);   // 当前在 hits 里的第几页
+        const docHitMarkIdx = ref(0);  // 当前页内第几处
+
+        // 全局序号：跨页累计
+        const docGlobalIdx = computed(() => {
+          let n = 0;
+          for (let i = 0; i < docHitIndex.value; i++) n += docSearchHits.value[i].count;
+          return n + docHitMarkIdx.value;
+        });
+        const docTotalCount = computed(() => {
+          let n = 0;
+          for (const h of docSearchHits.value) n += h.count;
+          return n;
+        });
+
+        const highlightDocKeyword = () => {
+          const keyword = docSearchKeyword.value.trim();
+          highlightKeywordInContainer('.doc-content-scroll', keyword, 'doc-hit', docHitMarkIdx.value);
+        };
+
+        // 跳到 hits 第 idx 页的第 markIdx 处
+        const goToDocHit = async (idx, markIdx = 0) => {
+          docHitIndex.value = idx;
+          docHitMarkIdx.value = markIdx;
+          const hit = docSearchHits.value[idx];
+          await renderDocPage(hit.page, selectedDocFile.value);
+          docPage.value = hit.page
+          await nextTick();
+          highlightDocKeyword();
+        };
+
+        const searchDocContent = async () => {
+          const keyword = docSearchKeyword.value.trim();
+          if (!keyword || !selectedDocFile.value) return;
+          docSearching.value = true;
+          try {
+            const response = await axios.get('/project/file-search', {
+              params: {
+                path: projectPath.value,
+                filename: selectedDocFile.value,
+                type: 'doc',
+                keyword: keyword
+              }
+            });
+            if (response.data.status === 'success') {
+              docSearchHits.value = response.data.data.hits || [];
+              if (docSearchHits.value.length) {
+                await goToDocHit(0, 0);
+              } else {
+                ElMessage.warning('未找到相关内容');
+              }
+            } else {
+              ElMessage.error(response.data.message || '搜索失败');
+            }
+          } catch (error) {
+            console.error('搜索文档失败：', error);
+            ElMessage.error('搜索文档失败');
+          } finally {
+            docSearching.value = false;
+          }
+        };
+
+        // 上一个/下一个：先页内走，走完翻页，末尾循环
+        const jumpToDocHit = async (step) => {
+          const total = docSearchHits.value.length;
+          if (!total) return;
+          const hit = docSearchHits.value[docHitIndex.value];
+          let newIdx = docHitIndex.value;
+          let newMarkIdx = docHitMarkIdx.value + step;
+
+          if (newMarkIdx >= hit.count) {
+            newIdx = (newIdx + 1) % total;
+            await goToDocHit(newIdx, 0);
+          } else if (newMarkIdx < 0) {
+            newIdx = (newIdx - 1 + total) % total;
+            await goToDocHit(newIdx, docSearchHits.value[newIdx].count - 1);
+          } else {
+            // 页内移动，不翻页，只移动高亮
+            docHitMarkIdx.value = newMarkIdx;
+            highlightDocKeyword();
+          }
+        };
+
+        const resetDocSearch = () => {
+          docSearchHits.value = [];
+          docHitIndex.value = -1;
+          docHitMarkIdx.value = 0;
+        };
+
+        // ========== code 搜索 ==========
+        const codeSearchKeyword = ref('');
+        const codeSearching = ref(false);
+        const codeSearchHits = ref([]);
+        const codeHitIndex = ref(-1);
+        const codeHitMarkIdx = ref(0);
+
+        const codeGlobalIdx = computed(() => {
+          let n = 0;
+          for (let i = 0; i < codeHitIndex.value; i++) n += codeSearchHits.value[i].count;
+          return n + codeHitMarkIdx.value;
+        });
+        const codeTotalCount = computed(() => {
+          let n = 0;
+          for (const h of codeSearchHits.value) n += h.count;
+          return n;
+        });
+
+        const highlightCodeKeyword = () => {
+          const keyword = codeSearchKeyword.value.trim();
+          highlightKeywordInContainer('.content-text-code', keyword, 'code-hit', codeHitMarkIdx.value);
+        };
+
+        const goToCodeHit = async (idx, markIdx = 0) => {
+          codeHitIndex.value = idx;
+          codeHitMarkIdx.value = markIdx;
+          const hit = codeSearchHits.value[idx];
+          await renderCodePage(hit.page, selectedCodeFile.value);
+          codePage.value = hit.page;
+          await nextTick();
+          highlightCodeKeyword();
+        };
+
+        const searchCodeContent = async () => {
+          const keyword = codeSearchKeyword.value.trim();
+          if (!keyword || !selectedCodeFile.value) return;
+          codeSearching.value = true;
+          try {
+            const response = await axios.get('/project/file-search', {
+              params: {
+                path: projectPath.value,
+                filename: selectedCodeFile.value,
+                type: 'code',
+                keyword: keyword
+              }
+            });
+            if (response.data.status === 'success') {
+              codeSearchHits.value = response.data.data.hits || [];
+              if (codeSearchHits.value.length) {
+                await goToCodeHit(0, 0);
+              } else {
+                ElMessage.warning('未找到相关内容');
+              }
+            } else {
+              ElMessage.error(response.data.message || '搜索失败');
+            }
+          } catch (error) {
+            console.error('搜索代码失败：', error);
+            ElMessage.error('搜索代码失败');
+          } finally {
+            codeSearching.value = false;
+          }
+        };
+
+        const jumpToCodeHit = async (step) => {
+          const total = codeSearchHits.value.length;
+          if (!total) return;
+          const hit = codeSearchHits.value[codeHitIndex.value];
+          let newIdx = codeHitIndex.value;
+          let newMarkIdx = codeHitMarkIdx.value + step;
+
+          if (newMarkIdx >= hit.count) {
+            newIdx = (newIdx + 1) % total;
+            await goToCodeHit(newIdx, 0);
+          } else if (newMarkIdx < 0) {
+            newIdx = (newIdx - 1 + total) % total;
+            await goToCodeHit(newIdx, codeSearchHits.value[newIdx].count - 1);
+          } else {
+            codeHitMarkIdx.value = newMarkIdx;
+            highlightCodeKeyword();
+          }
+        };
+
+        const resetCodeSearch = () => {
+          codeSearchHits.value = [];
+          codeHitIndex.value = -1;
+          codeHitMarkIdx.value = 0;
+        };
+
+        // 三个搜索框的展开状态，默认收起
+        const showAlignmentSearch = ref(false);
+        const showDocSearch = ref(false);
+        const showCodeSearch = ref(false);
+
+        // 展开时聚焦输入框；收起时清空关键词并重置列表/状态
+        const toggleAlignmentSearch = async () => {
+          showAlignmentSearch.value = !showAlignmentSearch.value;
+          if (!showAlignmentSearch.value && alignmentSearchKeyword.value) {
+            alignmentSearchKeyword.value = '';
+            alignmentPage.value = 1;
+            await fetchAlignmentsSidebarPage(); // 收起时恢复完整列表
+          }
+        };
+
+        const toggleDocSearch = () => {
+          showDocSearch.value = !showDocSearch.value;
+          if (!showDocSearch.value) {
+            docSearchKeyword.value = '';
+            resetDocSearch();
+            // 重新渲染一次当前页，清掉残留高亮
+            renderDocPage(currentDocPage.value, selectedDocFile.value);
+          }
+        };
+
+        const toggleCodeSearch = () => {
+          showCodeSearch.value = !showCodeSearch.value;
+          if (!showCodeSearch.value) {
+            codeSearchKeyword.value = '';
+            resetCodeSearch();
+            renderCodePage(currentCodePage.value, selectedCodeFile.value);
+          }
+        };
+
+        // 清空 doc 搜索: 重置状态并去掉页面高亮
+        const clearDocSearch = () => {
+          docSearchKeyword.value = '';
+          resetDocSearch();
+          renderDocPage(currentDocPage.value, selectedDocFile.value)
+        }
+
+        // 清空 code 搜索
+        const clearCodeSearch = () => {
+          codeSearchKeyword.value = '';
+          resetCodeSearch();
+          renderCodePage(currentCodePage.value, selectedCodeFile.value)
+        }
+
 
         const goToDocFirstPage = async () => {
             if (currentDocPage.value === 1) return;
@@ -3632,6 +3928,7 @@ const app = createApp({
               formData.append('projectPath', projectPath.value);
               formData.append('project_id', new URLSearchParams(window.location.search).get('project_id') || '');
               formData.append('parseDocMethod', manualParseDocMethod);
+              //formData.append('replaceExistingAlignments', 'true');
               const response = await axios.post('/api/manual-alignments/import', formData, {
                 timeout: 120000
               });
@@ -11657,6 +11954,14 @@ const app = createApp({
          * 暴露到模板
          ***********************/
         return {
+            // 对齐块搜索
+            alignmentSearchKeyword, showAlignmentSearch, toggleAlignmentSearch, showDocSearch, toggleDocSearch,
+            showCodeSearch, toggleCodeSearch, handleAlignmentSearch,
+            // doc/code 搜索
+            docSearchKeyword, docSearching, docSearchHits, docGlobalIdx, docTotalCount,
+            searchDocContent, jumpToDocHit, clearDocSearch,
+            codeSearchKeyword, codeSearching, codeSearchHits, codeGlobalIdx, codeTotalCount,
+            searchCodeContent, jumpToCodeHit, clearCodeSearch,
             // 一键审查
             autoReviewVisible,
             autoReviewSubmitting,
@@ -12225,6 +12530,9 @@ const app = createApp({
 /****************************
  * 应用挂载
  ****************************/
+ for (const [k, v] of Object.entries(ElementPlusIconsVue)) {
+    app.component(k, v);
+ }
 app.use(ElementPlus, { locale: ElementPlus.zhCn});
 app.mount('#app');
 
