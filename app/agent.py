@@ -239,6 +239,7 @@ def query_llm(message, model_type=MODEL_NAME, history=None, temperature=0.1, top
     client = OpenAI(
         api_key=API_KEY,
         base_url=model_url,
+        #max_retries=3
     )
 
     messages = []
@@ -2145,7 +2146,7 @@ def md_image_pipeline_parse(md_path, model_type):
         if not image_content_data:
             print(f"全部的 图片转 content_list 失败")
             return
-
+        print(f"图片正在输入大模型进行转换......")
         # 调用
         response = query_llm(message=image_content_data, model_type=model_type)
 
@@ -2156,7 +2157,7 @@ def md_image_pipeline_parse(md_path, model_type):
         if not parse_data:
             print(f"解析大模型输出内容为空")
             return
-
+        print(f"图片转换成功！")
         # 写入
         # write_content_to_md(md_path, parse_data)
         replace_image_with_content(md_path, parse_data)

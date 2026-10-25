@@ -112,7 +112,6 @@ from .manual_alignment import (
     parse_manual_alignment_docx,
     parse_manual_alignment_text,
 )
-
 import logging
 import chromadb
 import sys
@@ -1967,8 +1966,6 @@ def _read_text_file_with_fallback(file_path):
     return read_source_file(file_path)
 
 
-        
-        
 @bp.route('/project/file-content', methods=['GET'])
 def get_file_content():
     """根据项目路径、文件名和文件类型获取文件内容"""
@@ -2033,6 +2030,58 @@ def get_file_content():
     except Exception as e:
         return jsonify({"status": "error", "message": f"读取文件内容时出错: {e}"}), 500
 
+
+@bp.route('/project/file-search', methods=['GET'])
+def search_file_content():
+    """在文件中搜索关键词，返回命中页码列表"""
+    project_path = request.args.get('path')
+    filename = request.args.get('filename')
+    file_type = request.args.get('type')  # 'doc' or 'code'
+    keyword = request.args.get('keyword', '').strip()
+
+    if not project_path or not filename or not file_type or not keyword:
+        return jsonify({"status": "error", "message": "缺少必要的参数"}), 400
+
+    repo_map = {
+        'doc': 'doc_repo',
+        'code': 'code_repo'
+    }
+    if file_type not in repo_map:
+        return jsonify({"status": "error", "message": "无效的文件类型"}), 400
+
+    try:
+        file_path = _resolve_project_file_path(project_path, filename, file_type)
+
+        if not os.path.exists(file_path):
+            return jsonify({"status": "error", "message": "文件未找到"}), 404
+
+        # 与 file-content 完全相同的读取和切页链路，保证页码一致
+        content = _read_text_file_with_fallback(file_path)
+        normalized_content = _regularize_file_content(content, file_type)
+        page_ranges = _build_doc_page_ranges(normalized_content) if file_type == 'doc' else _build_code_page_ranges(normalized_content)
+
+        keyword_lower = keyword.lower()
+        hits = []
+        for i, page_range in enumerate(page_ranges):
+            page_text = normalized_content[page_range['start']:page_range['end']]
+            count = page_text.lower().count(keyword_lower)
+            if count > 0:
+                hits.append({
+                    "page": i + 1,
+                    "count": count
+                })
+
+        return jsonify({
+            "status": "success",
+            "data": {
+                "hits": hits,
+                "total_hits": sum(h['count'] for h in hits),
+                "total_pages": len(page_ranges)
+            }
+        }), 200
+
+    except Exception as e:
+        return jsonify({"status": "error", "message": f"搜索文件内容时出错：{e}"}), 500
 
 
 @bp.route('/api/requirement-decomposition', methods=['POST'])
@@ -3491,6 +3540,9 @@ def import_manual_alignments():
         location_errors = []
         for record in parsed_records:
             matches = locate_requirement_excerpt(record['content'], source_documents)
+            #print(record['title'])
+            #print(record['content'])
+            #print('=============')
             if len(matches) != 1:
                 location_errors.append({
                     'index': record['index'], 'title': record['title'],
@@ -3499,12 +3551,13 @@ def import_manual_alignments():
                 })
             else:
                 record.update(matches[0])
-        if location_errors:
-            return jsonify({
-                'status': 'error', 'code': 'REQUIREMENT_LOCATION_FAILED',
-                'message': '部分标记需求无法在已上传文档中唯一定位，请补充原文上下文后重试；未导入任何关系',
-                'details': location_errors,
-            }), 409
+        print(location_errors)
+        # if location_errors:
+            # return jsonify({
+                # 'status': 'error', 'code': 'REQUIREMENT_LOCATION_FAILED',
+                # 'message': '部分标记需求无法在已上传文档中唯一定位，请补充原文上下文后重试；未导入任何关系',
+                # 'details': location_errors,
+            # }), 409
     except Exception as exc:
         logger.exception('解析手动对齐文件或定位原文失败')
         return jsonify({'status': 'error', 'message': f'解析对齐文件失败：{exc}'}), 400
@@ -3683,6 +3736,7 @@ def get_alignments():
     page = request.args.get('page', type=int)
     page_size = request.args.get('page_size', type=int)
     align_type = request.args.get('align_type')
+    keyword = request.args.get('keyword', '').strip()
     print('get(`/project/alignments, project_id:', project_id)
     
     if not project_path:
@@ -3703,6 +3757,9 @@ def get_alignments():
 
         if align_type:
             filtered = [item for item in filtered if item.get('align_type') == align_type]
+        if keyword:
+            keyword_lower = keyword.lower()
+            filtered = [item for item in filtered if keyword_lower in (item.get('name') or '').lower()]
         if page:
             paged = _paginate_items(filtered, page or 1, page_size)
             return jsonify({

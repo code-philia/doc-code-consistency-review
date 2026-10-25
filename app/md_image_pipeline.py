@@ -3,6 +3,7 @@ import os
 import re
 import subprocess
 
+from utils.word_parser import VectorConverter
 from .prompt import MD_IMAGE_PROMPT_TEMPLATE
 from pathlib import Path
 
@@ -73,7 +74,8 @@ def get_image_paths(md_path: str, media_dir: str = None) -> list[str]:
         media_dir = os.path.join(md_dir, "media")
 
     # 转换
-    convert_vector_to_png(media_dir)
+    # convert_vector_to_png(media_dir)
+    VectorConverter().convert_dir(media_dir)
 
     # 收集文档中出现过的图片名称（两种引用形式都支持）
     names: list[str] = []
@@ -360,6 +362,8 @@ def build_batch_content_list(image_paths: list[str],
             print(f"图片转 content_list 失败：{path}")
         else:
             content_list.append(image_item)
+    #print(f"图片 URL: {image_paths}")
+    print(f"图片一共有：{len(content_list)}")
     return content_list if len(content_list) > 1 else []
 
 
@@ -475,6 +479,7 @@ def convert_vector_to_png(image_dir):
                 print(f"转换失败: {vec.name}")
     except BaseException as e:
         print(f"转换过程中出错了： {e}")
+
 
 if __name__ == "__main__":
     pass

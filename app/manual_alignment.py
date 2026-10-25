@@ -359,7 +359,7 @@ def as_doc_range(block: Dict[str, Any]) -> Dict[str, Any]:
         "end": int(block.get("end") or 0),
     }
 
-
+ 
 def locate_requirement_excerpt(excerpt, documents):
     """Return unique source locations, retaining original text and UI offsets.
 
@@ -367,22 +367,61 @@ def locate_requirement_excerpt(excerpt, documents):
     their normalized forms with a character map, never a similarity threshold.
     Multiple occurrences remain ambiguous instead of silently choosing one.
     """
+    # def normalized(text):
+        # chars, offsets = [], []
+        # for offset, char in enumerate(text):
+            # for value in unicodedata.normalize('NFKC', char):
+                # if not value.isspace() and value not in '#*`_':
+                    # chars.append(value)
+                    # offsets.append(offset)
+        # return ''.join(chars), offsets
     def normalized(text):
         chars, offsets = [], []
+        invisible_chars = {'\u200b', '\ufeff', '\u200c', '\u200d', '\u00ad'}
+        
+        # 定义 Delta 符号的变体
+        delta_variants = {
+            '\u2206',  # INCREMENT (∆)
+            '\u0394',  # GREEK CAPITAL LETTER DELTA (Δ)
+        }
+        
+        # 定义 OCR 乱码问号
+        noise_chars = {'?'} 
+        
         for offset, char in enumerate(text):
             for value in unicodedata.normalize('NFKC', char):
-                if not value.isspace() and value not in '#*`_':
-                    chars.append(value)
-                    offsets.append(offset)
+                # 1. 剔除空白、Markdown、零宽字符
+                if value.isspace() or value in '#*`_' or value in invisible_chars:
+                    continue
+                
+                # 2. 剔除 OCR 乱码问号
+                if value in noise_chars:
+                    continue
+                
+                # 3. 【关键修改】直接移除 Delta 符号，而不是替换
+                # 因为 content 中可能缺失了 Delta，替换会导致 wanted 多出一个字符
+                if value in delta_variants:
+                    continue
+                
+                chars.append(value)
+                offsets.append(offset)
         return ''.join(chars), offsets
-
+            
+    # 先移除 HTML 标签
+    excerpt = re.sub(r'<[^>]+>', '', excerpt) # 移除所有 HTML 标签，不仅仅是 img
     wanted, _ = normalized(excerpt)
     if not wanted:
         return []
     matches = []
+    #wanted = re.sub(r'<img[^>]*>', '', wanted) # 去除<imgsrc="media/image1.png"id="1">格式的文本，保证find函数不受影响
     for filename, content in documents.items():
+        content = re.sub(r'<[^>]+>', '', content)
         haystack, offsets = normalized(content)
         start = haystack.find(wanted)
+        #print(wanted)
+        #print(haystack)
+        #print(start)
+        #print('======================')
         while start >= 0:
             source_start = offsets[start]
             source_end = offsets[start + len(wanted) - 1] + 1
@@ -391,13 +430,16 @@ def locate_requirement_excerpt(excerpt, documents):
             while source_start > 0 and content[source_start - 1] in '*`_':
                 source_start -= 1
             line_start = content.rfind('\n', 0, source_start) + 1
-            if re.fullmatch(r'[ \t]{0,3}#{1,6}[ \t]+', content[line_start:source_start]):
+            #if re.fullmatch(r'[ \t]{0,3}#{1,6}[ \t]+', content[line_start:source_start]):
+            if re.match(r'[ \t]{0,3}#{1,6}[ \t]+', content[line_start:]):
                 source_start = line_start
             while source_end < len(content) and content[source_end] in '*`_':
                 source_end += 1
             # Retain a Markdown heading/decoration immediately around the text,
             # when the excerpt itself includes that decoration.
             exact = content.find(excerpt)
+            #print(content)
+            #print("==========")
             if exact >= 0 and exact <= source_start and exact + len(excerpt) >= source_end:
                 source_start, source_end = exact, exact + len(excerpt)
             matches.append({
@@ -406,6 +448,9 @@ def locate_requirement_excerpt(excerpt, documents):
                 'content': content[source_start:source_end],
             })
             start = haystack.find(wanted, start + 1)
+            #print(content)
+            #print(matches)
+            #print('======================')
     return matches
 
 
