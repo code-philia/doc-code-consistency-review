@@ -1,6 +1,6 @@
 import platform
 import sys
-
+import re
 from .docx2md import do_convert
 
 import zipfile
@@ -38,6 +38,13 @@ def convertDocToMarkdown(filePath, targetFolder, parseDocMethod):
     savedName = f"{fileNamePrefix}.md"
     savedFilePath = os.path.join(savedDir, savedName)
     do_convert(filePath, parseDocMethod, target_dir=savedDir, use_md_table=True, savedMdName=savedFilePath)
+    
+    with open(savedFilePath, 'r', encoding='utf-8') as f:
+        content = f.read()
+    #new_content = re.sub(r'#{10,}', '', content)
+    new_content = re.sub(r'#{10,}[ \t]*', '', content)
+    with open(savedFilePath, 'w', encoding='utf-8') as f:
+        f.write(new_content)
     
     # 清除转换过程中产生的临时文件及log，debug时请注释
     # repo_root = Path(__file__).resolve().parent

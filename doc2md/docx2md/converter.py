@@ -320,7 +320,7 @@ class Converter:
                         afterinfo = "{array}{" + tempstr +"}"
                         sub_text = sub_text.replace(beforinfo,afterinfo)
         sub_text = sub_text.replace(manual_requirement_start_token, "$$$$$")
-
+        flag = False
         pOutlinelevel = self.get_first_element(node,'./pPr/outlineLvl')
         if pOutlinelevel is not None:
             heading_str = pOutlinelevel.attrib.get("val","0")
@@ -331,6 +331,7 @@ class Converter:
                 md_tag = ""
             if md_tag:
                 sub_text = f"{md_tag} {sub_text}"
+                flag = True
 
         pStyle = self.get_first_element(node, "./pPr/pStyle")
         if pStyle is None:
@@ -699,9 +700,41 @@ class Converter:
             file=of,
         )
 
+    # def emit_image(self, of, id):
+        # tag_id = f"image{self.image_counter()}"
+        # #print(f'<img src="{self.media[id].alt_path}" id="{tag_id}">', end="", file=of)
+        # print(f'<img src="{self.media[id].alt_path}" id="{tag_id}">', end="", file=of)
+        
     def emit_image(self, of, id):
+        # 1. 获取媒体对象
+        media_obj = self.media.get(id)
         tag_id = f"image{self.image_counter()}"
-        print(f'<img src="{self.media[id].alt_path}" id="{tag_id}">', end="", file=of)
+        if not media_obj:
+            #print(f"[Warning] Media ID {id} not found in media map", file=sys.stderr)
+            print(f'<img src="{self.media[id].alt_path}" id="{tag_id}">', end="", file=of)
+            return
+
+        # 2. 获取文件路径/文件名
+        # 假设 alt_path 是类似 "media/image1.png" 或 "image1.png"
+        file_path = media_obj.alt_path
+        
+        # 3. 从文件名中提取数字
+        # 匹配文件名中最后一个数字序列，例如 "image1.png" -> "1", "image12.png" -> "12"
+        # 使用正则 r'(\d+)' 提取所有数字，通常我们取最后一个或第一个，这里假设文件名格式固定为 imageN.png
+        match = re.search(r'(\d+)', file_path)
+        
+        if match:
+            # 提取到的数字字符串，例如 "1"
+            img_id = match.group(1)
+        else:
+            # 如果文件名中没有数字（异常情况），回退到自增计数器或原 id
+            # 这里建议回退到自增计数器，保证 id 唯一
+            img_id = str(self.image_counter())
+            #print(f"[Warning] No number found in filename: {file_path}, using counter id: {img_id}", file=sys.stderr)
+
+        # 4. 输出 HTML
+        # src 使用完整路径，id 使用提取出的数字
+        print(f'<img src="{file_path}" id="{img_id}">', end="", file=of)
 
     namespace = {'m': 'http://schemas.openxmlformats.org/officeDocument/2006/math'}
 
