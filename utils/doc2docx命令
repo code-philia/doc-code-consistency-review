@@ -6,6 +6,8 @@ curl -X POST http://127.0.0.1:5009/convert -F "file=@/home/sxx/test.doc" --outpu
 docker 命令
 docker-compose logs -f 看日志
 
+
+先覆盖/home/sxx/converter路径下的ubuntu_converter.py，
 docker-compose restart 更新代码 重启用
 
 docker ps | grep doc-converter 查看服务运行状态

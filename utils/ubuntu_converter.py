@@ -99,6 +99,58 @@ def convert_vsd():
         logger.error(f"报错:{str(e)}")
         return jsonify({"error": str(e)}), 500
 
+# 转png
+@app.route(rule="/convert_vector", methods=["POST"])
+def convert_vector():
+    logger.info("开始----------------")
+    if "file" not in request.files:
+        # logger.info("no file----------------")
+        return {"error": "no file"}, 400
+
+    file = request.files["file"]
+    # logger.info("1----------------")
+    ext = os.path.splitext(file.filename)[1].lower()
+    # logger.info("2----------------")
+    if ext not in [".emf", ".wmf"]:
+        return {"error": "only emf/wmf"}, 400
+
+    tmp_dir = tempfile.mkdtemp()
+    # logger.info("3----------------")
+    input_path = os.path.join(tmp_dir, file.filename)
+    file.save(input_path)
+    # logger.info("4----------------")
+
+    # LibreOffice 转换
+    output_name = os.path.splitext(file.filename)[0] + ".png"
+    output_path = os.path.join(tmp_dir, output_name)
+
+    try:
+        # logger.info("try----------------")
+        subprocess.run(
+            args=["soffice", "--headless", "--convert-to", "png",
+                  "--outdir", tmp_dir, input_path],
+            capture_output=True, timeout=600
+        )
+
+        if not os.path.exists(output_path):
+            logger.info("soffice 执行成功但文件未生成")
+            return jsonify({"error": "soffice 执行成功但文件未生成"})
+
+        logger.info(f"output_path:{output_path}")
+        return send_file(output_path, as_attachment=True, download_name=output_name)
+
+    except subprocess.CalledProcessError as e:
+        logger.error(f"报错:{str(e)}")
+        error_msg = e.stderr.decode("utf-8", errors="ignore") if e.stderr else "未知错误"
+        return jsonify({
+            "error": "soffice 转换失败",
+            "returncode": e.returncode,
+            "detail": error_msg
+        }), 500
+    except Exception as e:
+        logger.error(f"报错:{str(e)}")
+        return jsonify({"error": str(e)}), 500
+
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=5009)

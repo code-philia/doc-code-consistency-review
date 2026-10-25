@@ -3,6 +3,7 @@ import shutil
 import subprocess
 import tempfile
 from io import BytesIO
+from pathlib import Path
 
 import requests
 from werkzeug.datastructures import FileStorage
@@ -120,6 +121,84 @@ class DocConverter:
 
         png_name = os.path.splitext(os.path.basename(vsd_path))[0] + ".png"
         output_path = os.path.join(output_dir, png_name)
+        with open(output_path, "wb") as f:
+            f.write(resp.content)
+        return output_path
+
+
+class VectorConverter:
+    """
+    跨平台 EMF/WMF 转 PNG 转换器
+      - Windows: 调用本地 LibreOffice (soffice)
+      - Linux:   调用远程 Ubuntu 转换接口
+    """
+
+    def __init__(self, remote_api=None):
+        """
+        :param remote_api: 远程转换接口地址
+        """
+        self.system = os.name  # 'nt'=Windows 'posix'=Linux
+        self.remote_api = remote_api or os.getenv("VECTOR_CONVERT_API", "") or "http://10.123.0.230:5009/convert_vector"
+
+    def convert_dir(self, image_dir):
+        """
+        批量转换目录下的 EMF/WMF 为 PNG
+        :param image_dir: 图片目录
+        :return: 成功转换的 png 路径列表
+        """
+        image_dir = Path(image_dir)
+
+        vector_files = []
+        for ext in ("*.emf", "*.wmf"):
+            vector_files.extend(image_dir.glob(ext))
+
+        if not vector_files:
+            print("没有找到 EMF/WMF 文件")
+            return []
+
+        results = []
+        for vec in vector_files:
+            png = vec.with_suffix(".png")
+            if png.exists():
+                print(f"跳过（已存在）: {png.name}")
+                continue
+            try:
+                if self.system == "nt":
+                    out = self._convert_local(vec, image_dir)
+                else:  # Linux
+                    out = self._convert_remote(vec, image_dir)
+                results.append(out)
+                print(f"转换成功! {vec.name} -> {Path(out).name}")
+            except Exception as e:
+                print(f"转换失败: {vec.name} - {e}")
+        return results
+
+    @staticmethod
+    def _convert_local(vec_path, output_dir):
+        """Windows 本地 LibreOffice 转换"""
+        cmd = ["soffice", "--headless", "--convert-to", "png",
+               "--outdir", str(output_dir), str(vec_path)]
+        result = subprocess.run(cmd, capture_output=True, text=True)
+
+        png = Path(vec_path).with_suffix(".png")
+        if result.returncode == 0 and png.exists():
+            return str(png)
+        raise RuntimeError(f"soffice 转换失败: {result.stderr}")
+
+    def _convert_remote(self, vec_path, output_dir):
+        """Linux 调用远程 Ubuntu 接口转换"""
+        if not self.remote_api:
+            raise RuntimeError("Linux 环境需要配置 VECTOR_CONVERT_API 环境变量")
+
+        with open(vec_path, "rb") as f:
+            files = {"file": (os.path.basename(vec_path), f, "application/octet-stream")}
+            resp = requests.post(self.remote_api, files=files, timeout=600)
+
+        if resp.status_code != 200:
+            raise RuntimeError(f"远程转换失败: {resp.status_code} - {resp.text}")
+
+        png_name = os.path.basename(vec_path).rsplit(".", 1)[0] + ".png"
+        output_path = os.path.join(str(output_dir), png_name)
         with open(output_path, "wb") as f:
             f.write(resp.content)
         return output_path
