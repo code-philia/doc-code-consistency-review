@@ -1,3 +1,35 @@
+import { getMarkdownPages } from './rendering/markdown-renderer.js';
+import { controllerFor, disposePane, disposeHighlights } from './rendering/highlight-controller.js';
+import { sourceRangeForDOM, mappedSelection, domRangesForSource } from './rendering/source-map.js';
+import { createOffsetIndex, lineRangeToOffsets, offsetsToLineRange, adaptSourceRange, normalizeSource, describeSource, stripSourceMetadata } from './rendering/source-contract.js';
+// Keep the one-file integration usable with the current project template.
+if(!document.querySelector('link[data-source-rendering]')) {
+    const link=document.createElement('link');link.rel='stylesheet';link.dataset.sourceRendering='true';
+    link.href=new URL('../css/source-rendering.css',import.meta.url).href;document.head.append(link);
+}
+const sourceLoadEpoch = { doc: 0, code: 0 };
+const sourceLoadAbort = { doc: null, code: null };
+const sourceContexts = new Map();
+axios.interceptors.request.use(config => {
+    if(typeof config.data==='string'){
+        try{config.data=JSON.stringify(stripSourceMetadata(JSON.parse(config.data)));}catch{}
+    }else if(config.data && !(config.data instanceof FormData))config.data=stripSourceMetadata(config.data);
+    return config;
+});
+const sliceFileSource = (source, start, end) => createOffsetIndex(source).slice(start, end);
+const convertOffsetToLineNumbers = (source, start, end) => offsetsToLineRange(source, start, end);
+function metadataForExistingRange(value, source, type, file) {
+    const context = sourceContexts.get(type + ':' + file);
+    const result = context && adaptSourceRange(value, source, context, { kind: type });
+    if (!result || !result.status.startsWith('verified')) throw new Error('所选范围的坐标无效，不能直接写回');
+    return { _sourceContext: context, start:result.value.start, end:result.value.end };
+}
+function selectionSourceMetadata(type) {
+    const pane = document.querySelector(type === 'doc' ? '.content-text-doc' : '.content-text-code');
+    const mapped = pane?.querySelector('[data-source-rendering="mapped-v2"]');
+    if (!mapped) throw new Error('原文映射尚未准备好，请重新加载文件');
+    return { _sourceContext: JSON.parse(mapped.dataset.sourceContract) };
+}
 /****************************
  * 全局状态与配置
  ****************************/
@@ -8,8 +40,8 @@ let activeView = 'alignmentView'; // 当前活动视图
 const { createApp, ref, onMounted, onUnmounted, onBeforeUnmount, computed, nextTick, watch, reactive } = Vue;
 const { ElMessage, ElMessageBox, ElLoading } = ElementPlus;
 import {
-    regularizeFileContent, renderMarkdown, formatCodeWithLineNumbers, getSourceDocumentRange, convertOffsetToLineNumbers,  generateUUIDLike, updateHighlightPositions, extractPlainTextFromMarkdown, removeAllHighlights,
-    clearDecompositionHighlights, renderDecompositionBlock, updateDecompositionPositions
+    renderMarkdownSync, formatCodeWithLineNumbers, getSourceDocumentRange, generateUUIDLike, updateHighlightPositions, extractPlainTextFromMarkdown, removeAllHighlights,
+    clearDecompositionHighlights, updateDecompositionPositions
 } from './utils.js';
 import { mermaid } from './thirdParty/bundle.js';
 mermaid.initialize({
@@ -282,8 +314,6 @@ const app = createApp({
         const currentDocBlockIndex = ref(0);
         const currentCodeBlockIndex = ref(0);
 
-        let linkedDocElement = null;
-        let linkedCodeElement = null;
         let linkedAlignmentIdPersist = null;
 
         // 分解块数据
@@ -559,12 +589,13 @@ const app = createApp({
 
         const shouldRenderAlignmentAsAlignedBlock = (alignment) => {
             if (!alignment) return false;
-            if (Number(alignment.isCodeReview || 0) === 1) {
+            if (Number(alignment.is_code_review ?? alignment.isCodeReview ?? 0) === 1) {
                 return !!alignment.isReviewed;
             }
-            return Number(alignment.is_alignment || 0) === 1 &&
-                Array.isArray(alignment.docRanges) && alignment.docRanges.length > 0 &&
-                Array.isArray(alignment.codeRanges) && alignment.codeRanges.length > 0;
+            // A manually created relation can contain only the selected side.
+            // is_alignment tracks business completeness, not whether its saved ranges are visible.
+            return (Array.isArray(alignment.docRanges) && alignment.docRanges.length > 0) ||
+                (Array.isArray(alignment.codeRanges) && alignment.codeRanges.length > 0);
         };
 
         const getKbSelectionKey = (kb) => {
@@ -949,7 +980,9 @@ const app = createApp({
             }
         }, { deep: true });
 
+        let sidebarAlignmentEpoch=0,sidebarBlocksEpoch=0;
         const fetchAlignmentSidebarPage = async () => {
+            const epoch=++sidebarAlignmentEpoch;
             if (!projectPath.value) return;
 //            if (resetPage) alignmentPage.value = 1;
 
@@ -978,6 +1011,7 @@ const app = createApp({
                     }
                 });
 
+                if(epoch!==sidebarAlignmentEpoch)return;
                 if (response.data.status === 'success') {
                     sidebarAlignmentItems.value = response.data.data || [];
                     alignmentTotal.value = response.data.total;
@@ -987,6 +1021,7 @@ const app = createApp({
                     alignmentTotal.value = 0;
                 }
             } catch (error) {
+                if(epoch!==sidebarAlignmentEpoch)return;
                 console.error('获取对齐分页数据出错:', error);
                 sidebarAlignmentItems.value = [];
                 alignmentTotal.value = 0;
@@ -1000,7 +1035,7 @@ const app = createApp({
         // 输入防抖 300ms, 自动搜索
         const handleAlignmentSearch = () => {
           clearTimeout(alignmentSearchTimer);
-          alignmentsSearchTimer = setTimeout(() => {
+          alignmentSearchTimer = setTimeout(() => {
             alignmentPage.value = 1; // 搜索时回到第一页
             fetchAlignmentSidebarPage();
           }, 300);
@@ -1019,6 +1054,7 @@ const app = createApp({
         }
 
         const fetchSidebarBlocksPage = async (resetPage = false) => {
+            const epoch=++sidebarBlocksEpoch;
             if (!projectPath.value) return;
             const urlParams = new URLSearchParams(window.location.search);
             const projectId = urlParams.get('project_id');
@@ -1042,6 +1078,7 @@ const app = createApp({
                     }
                 });
 
+                if(epoch!==sidebarBlocksEpoch)return;
                 if (response.data.status === 'success') {
                     targetRef.value = response.data.data || [];
                     totalRef.value = response.data.total
@@ -1051,11 +1088,12 @@ const app = createApp({
                     totalRef.value = 0;
                 }
             } catch (error) {
+                if(epoch!==sidebarBlocksEpoch)return;
                 console.error('获取块分页数据失败:', error);
                 targetRef.value = [];
                 totalRef.value = 0;
             } finally {
-                blockLoading.value = false;
+                if(epoch===sidebarBlocksEpoch)blockLoading.value = false;
             }
         };
 
@@ -1103,202 +1141,48 @@ const app = createApp({
         }
          
         // 加载并渲染需求分解块
-        const loadAndRenderDocBlocks = async (reload = true) => {
-            if (!projectPath.value) return;
+        const highlightFetchEpoch={doc:0,code:0};
+        const refreshPaneHighlights = async (type, reload = true) => {
+            const file = type === 'doc' ? selectedDocFile.value : selectedCodeFile.value;
+            if (!projectPath.value || !file) return;
+            const epoch = sourceLoadEpoch[type], highlightEpoch=++highlightFetchEpoch[type];
             try {
-                let blocks = currentDocBlocksForHighlight.value;
-                if (reload || !blocks || blocks.length === 0) {
-                    const urlParams = new URLSearchParams(window.location.search);
-                    const projectId = urlParams.get('project_id');
-                    const response = await axios.get('/api/get-doc-blocks', {
-                        params: {
-                            projectPath: projectPath.value,
-                            project_id: projectId,
-                            filename: selectedDocFile.value || ''
-                        }
-                    });
-                    if (response.data.status === 'success') {
-                        blocks = response.data.data;
-                        currentDocBlocksForHighlight.value = blocks;
-                    }
+                const response = await axios.get(`/api/get-${type}-blocks`, { params: {
+                    projectPath: projectPath.value, project_id: new URLSearchParams(location.search).get('project_id'), filename: file,
+                }});
+                if (highlightEpoch!==highlightFetchEpoch[type] || sourceLoadEpoch[type] !== epoch || file !== (type === 'doc' ? selectedDocFile.value : selectedCodeFile.value)) return;
+                const source = await ensureCurrentRawFileContent(type);
+                if (highlightEpoch!==highlightFetchEpoch[type] || sourceLoadEpoch[type] !== epoch) return;
+                const context = sourceContexts.get(type + ':' + file);
+                if (!context) return;
+                const blocks = response.data.status === 'success' ? response.data.data || [] : [];
+                if (type === 'doc') currentDocBlocksForHighlight.value = blocks;
+                else currentCodeBlocksForHighlight.value = blocks;
+                const records = []; let blocked = 0;
+                const add = (value, extra) => {
+                    if ((value.filename || value.file || value.documentId) !== file) return;
+                    const checked = adaptSourceRange(value,source,context,{kind:type});
+                    if (!checked.status.startsWith('verified')) { blocked++; return; }
+                    records.push({...checked.value,...extra});
+                };
+                blocks.forEach(block => add(block,{id:`block:${block.id}`,kind:'block',label:block.name || '未命名块',block}));
+                for (const alignment of alignmentResults.value || []) {
+                    const review = Number(alignment.is_code_review ?? alignment.isCodeReview ?? 0) === 1;
+                    if (!review && !shouldRenderAlignmentAsAlignedBlock(alignment)) continue;
+                    (alignment[type+'Ranges'] || []).forEach((range,index) => add(range,{
+                        id:`alignment:${alignment.id}:${index}`,kind:review?'review':'alignment',alignmentId:alignment.id,
+                        label:alignment.name || alignment.id,alignment,rangeIndex:index,
+                    }));
                 }
-                
-                if (blocks) {
-                    // Clear existing highlights
-                    clearDecompositionHighlights('doc');
-                    
-                    // Render highlights for current file
-                    if (selectedDocFile.value) {
-                        const currentFileBlocks = blocks.filter(b => b.filename === selectedDocFile.value);
-                        
-                        const alignedRanges = new Set();
-                        if (alignmentResults.value) {
-                            alignmentResults.value.forEach(alignment => {
-                                if (!shouldRenderAlignmentAsAlignedBlock(alignment)) {
-                                    return;
-                                }
-                                if (alignment.docRanges) {
-                                    alignment.docRanges.forEach(range => {
-                                        if (range.documentId === selectedDocFile.value) {
-                                            alignedRanges.add(`${range.start}-${range.end}`);
-                                        }
-                                    });
-                                }
-                            });
-                        }
-
-                        await nextTick(() => {
-                            currentFileBlocks.forEach(block => {
-                                const isAligned = alignedRanges.has(`${block.start}-${block.end}`);
-                                renderDecompositionBlock(block.start, block.end, 'doc', isAligned);
-                            });
-                        });
-                    }
-                }
-            } catch (error) {
-                console.error("加载需求分解块失败:", error);
-            }
+                renderingRangeWarnings.value = {...renderingRangeWarnings.value,[type]:blocked};
+                const c = controllerFor(type); c?.setRecords(records);
+                const focus = paneFocus[type];
+                if (focus && focus.file === file) c?.setFocus([focus]);
+            } catch (error) { console.error('加载范围失败:',error); }
         };
-
-        // Helper to convert line range to char offsets
-        const getOffsetsFromLineRange = (content, startLine, endLine) => {
-            if (!content) return { start: 0, end: 0 };
-            const lines = content.split(/\r\n|\r|\n/);
-            
-            let currentOffset = 0;
-            let startOffset = 0;
-            let endOffset = 0;
-            
-            // Lines are 1-based
-            for (let i = 0; i < lines.length; i++) {
-                const lineLength = lines[i].length + 1; // +1 for newline
-                
-                if (i + 1 === startLine) {
-                    startOffset = currentOffset;
-                }
-                
-                if (i + 1 === endLine) {
-                    endOffset = currentOffset + lines[i].length; // End of the line content (excluding newline usually, or including?)
-                    // If we want to highlight the whole line, usually we include content.
-                    // The decompose block usually implies the content of the lines.
-                    break;
-                }
-                
-                currentOffset += lineLength;
-            }
-            
-            // Handle case where endLine is beyond file length
-            if (endLine > lines.length) {
-                endOffset = currentOffset; 
-            }
-            
-            return { start: startOffset, end: endOffset };
-        };
-
-        // 加载并渲染代码分解块
-        const loadAndRenderCodeBlocks = async (reload = true) => {
-            if (!projectPath.value) return;
-            try {
-                let blocks = currentCodeBlocksForHighlight.value;
-                if (reload || !blocks || blocks.length === 0) {
-                    const urlParams = new URLSearchParams(window.location.search);
-                    const projectId = urlParams.get('project_id');
-                    const response = await axios.get('/api/get-code-blocks', {
-                        params: {
-                            projectPath: projectPath.value,
-                            project_id: projectId,
-                            filename: selectedCodeFile.value || ''
-                        }
-                    });
-                    if (response.data.status === 'success') {
-                        blocks = response.data.data;
-                        currentCodeBlocksForHighlight.value = blocks;
-                    }
-                }
-                
-                if (blocks) {
-                    // Clear existing highlights
-                    clearDecompositionHighlights('code');
-                    
-                    // Render highlights for current file
-                    if (selectedCodeFile.value) {
-                        const currentFileBlocks = blocks.filter(b => b.file === selectedCodeFile.value);
-                        
-                        const alignedCodeRanges = [];
-                        if (alignmentResults.value) {
-                            alignmentResults.value.forEach(alignment => {
-                                if (!shouldRenderAlignmentAsAlignedBlock(alignment)) {
-                                    return;
-                                }
-                                if (alignment.codeRanges) {
-                                    alignment.codeRanges.forEach(range => {
-                                        if (range.documentId === selectedCodeFile.value || range.filename === selectedCodeFile.value) {
-                                            alignedCodeRanges.push(range);
-                                        }
-                                    });
-                                }
-                            });
-                        }
-
-                        const isExactCodeRangeMatch = (left, right) => {
-                            if (!left || !right) return false;
-                            const leftFile = left.file || left.filename || left.documentId || '';
-                            const rightFile = right.file || right.filename || right.documentId || '';
-                            if (leftFile !== rightFile) return false;
-
-                            const leftStartLine = Number(left.startLine);
-                            const leftEndLine = Number(left.endLine);
-                            const rightStartLine = Number(right.startLine);
-                            const rightEndLine = Number(right.endLine);
-                            if (
-                                Number.isFinite(leftStartLine) &&
-                                Number.isFinite(leftEndLine) &&
-                                Number.isFinite(rightStartLine) &&
-                                Number.isFinite(rightEndLine)
-                            ) {
-                                return leftStartLine === rightStartLine && leftEndLine === rightEndLine;
-                            }
-
-                            const leftStart = Number(left.start);
-                            const leftEnd = Number(left.end);
-                            const rightStart = Number(right.start);
-                            const rightEnd = Number(right.end);
-                            return Number.isFinite(leftStart) && Number.isFinite(leftEnd) &&
-                                Number.isFinite(rightStart) && Number.isFinite(rightEnd) &&
-                                leftStart === rightStart && leftEnd === rightEnd;
-                        };
-
-                        const codeFileContent = await ensureCurrentRawFileContent('code');
-                        await nextTick(() => {
-                            currentFileBlocks.forEach(block => {
-                                let start, end;
-                                let isAligned = false;
-
-                                if (block.range && Array.isArray(block.range) && block.range.length === 2) {
-                                    const [startLine, endLine] = block.range;
-                                    const offsets = getOffsetsFromLineRange(codeFileContent, startLine, endLine);
-                                    start = offsets.start;
-                                    end = offsets.end;
-                                    
-                                    isAligned = alignedCodeRanges.some(r => isExactCodeRangeMatch(r, block));
-
-                                } else if (block.start !== undefined && block.end !== undefined) {
-                                    start = block.start;
-                                    end = block.end;
-                                    isAligned = alignedCodeRanges.some(r => isExactCodeRangeMatch(r, block));
-                                }
-                                
-                                if (start !== undefined && end !== undefined) {
-                                    renderDecompositionBlock(start, end, 'code', isAligned);
-                                }
-                            });
-                        });
-                    }
-                }
-            } catch (error) {
-                console.error("加载代码分解块失败:", error);
-            }
-        };
+        const loadAndRenderDocBlocks = (reload=true) => refreshPaneHighlights('doc',reload);
+        const loadAndRenderCodeBlocks = (reload=true) => refreshPaneHighlights('code',reload);
+        const getOffsetsFromLineRange = (content,startLine,endLine) => lineRangeToOffsets(content,Number(startLine),Number(endLine));
 
         const refreshBlocks = async () => {
              await fetchSidebarBlocksPage(true);
@@ -1342,6 +1226,7 @@ const app = createApp({
         
         const refreshAfterBatchDelete = async () => {
             clearLinkedAll();
+            alignmentNavigationEpoch++;
             currentSelectedAlignmentId.value = null;
             currentSelectedBlockIndex.value = -1;
             await fetchAllAlignments();
@@ -1428,7 +1313,9 @@ const app = createApp({
             }
         };
         
+        let alignmentFetchEpoch=0;
         const fetchAlignments = async () => {
+            const epoch=++alignmentFetchEpoch;
             if (!projectPath.value) return;
 
             try {
@@ -1443,6 +1330,7 @@ const app = createApp({
                         selected_code_file: selectedCodeFile.value || ''
                     }
                 });
+                if(epoch!==alignmentFetchEpoch)return;
                 if (response.data.status === 'success' && response.data.data) {
                     alignmentResults.value = Object.values(response.data.data || {});
                 } else {
@@ -1450,6 +1338,7 @@ const app = createApp({
                     ElMessage.warning(response.data.message || '获取对齐关系失败');
                 }
             } catch (error) {
+                if(epoch!==alignmentFetchEpoch)return;
                 console.error('获取对齐关系出错:', error);
                 alignmentResults.value = [];
                 ElMessage.error('获取对齐关系出错: ' + error.message);
@@ -1759,31 +1648,6 @@ const app = createApp({
         /***********************
          * Markdown渲染功能
          ***********************/
-        // 初始化 markdown-it
-        const md = window.markdownit({
-            html: true,
-            linkify: true,
-            typographer: true
-        });
-        
-        // 如果有 texmath 插件，则使用它
-        if (window.texmath && window.katex) {
-            // 确保texmath能找到katex引擎
-            window.texmath.katex = window.katex;
-            md.use(window.texmath, {
-                engine: window.katex,
-                delimiters: 'dollars',
-                katexOptions: {
-                    throwOnError: false,
-                    errorColor: '#cc0000',
-                    displayMode: false,
-                    output: 'html',
-                    trust: true
-                }
-            });
-        }
-
-
         const editorRefs = reactive({});
         const editStates = reactive(new Map());
 
@@ -1888,46 +1752,8 @@ const app = createApp({
         };
 
 
-        const renderMarkdownWithLatex = (markdownContent) => {
-            if (!markdownContent) return '';
-            try {
-                // 先处理数学公式
-                let processedContent = markdownContent;
-                if (window.katex) {
-                    // 处理块级公式 $$...$$
-                    processedContent = processedContent.replace(/\$\$([^$]+?)\$\$/g, (match, formula) => {
-                        try {
-                            return window.katex.renderToString(formula, {
-                                displayMode: true,
-                                throwOnError: false
-                            });
-                        } catch (e) {
-                            return match;
-                        }
-                    });
-                    
-                    // 处理行内公式 $...$
-                    processedContent = processedContent.replace(/\$([^$\n]+?)\$/g, (match, formula) => {
-                        try {
-                            return window.katex.renderToString(formula, {
-                                displayMode: false,
-                                throwOnError: false
-                            });
-                        } catch (e) {
-                            return match;
-                        }
-                    });
-                }
-                
-                // 然后渲染markdown
-                const html = md.render(processedContent);
-                return html;
-            } catch (error) {
-                console.error('Markdown渲染错误:', error);
-                return markdownContent; // 渲染失败时返回原文
-            }
-        };
-        
+        const renderMarkdownWithLatex = content => renderMarkdownSync(content || '');
+
         const manualDocSelectionContent = computed(() => {
             return renderMarkdownWithLatex(currentSelection.value?.content || '');
         });
@@ -1950,195 +1776,140 @@ const app = createApp({
         const docBlockTotalPages = computed(() => Math.max(1, Math.ceil(docBlockTotal.value / docBlockPageSize.value)));
         const codeBlockTotalPages = computed(() => Math.max(1, Math.ceil(codeBlockTotal.value / codeBlockPageSize.value)));
 
-        const shiftMarkdownParseOffsets = (html, offsetBase) => {
-            if (!html || !offsetBase) return html;
-            return html.replace(/(parse-(?:start|end)=")(\d+)(")/g, (_, prefix, value, suffix) => {
-                return `${prefix}${Number(value) + offsetBase}${suffix}`;
-            });
-        };
-
-        const fetchCodeFiles = async () => {
+        const renderingRangeWarnings = ref({ doc: 0, code: 0 });
+        const paneFocus = reactive({ doc:null, code:null });
+        const paneNavigationEpoch = { doc:0, code:0 };
+        const loadPanePage = async (type,file,page=1) => {
+            if (!file) return;
+            const epoch = ++sourceLoadEpoch[type];
+            sourceLoadAbort[type]?.abort();
+            const abort = sourceLoadAbort[type] = new AbortController();
             try {
-                const fileName = selectedCodeFile.value;
-                const response = await axios.get('/project/file-content', {
-                    params: {
-                        path: projectPath.value,
-                        filename: fileName,
-                        type: 'code',
-                        page: codePage.value
-                    }
-                });
-
-                if (response.data.status === 'success') {
-                    codeTotal.value = response.data.pagination?.total_pages;
-                    const renderedHtml = formatCodeWithLineNumbers(response.data.content || '');
-                    codePageRanges.value = response.data.pagination?.page_ranges || [];
-                    currentCodePage.value = response.data.pagination?.page || 1;
-                    codePageStartLine.value = response.data.start_line || 1;
-                    selectedCodeContent.value = shiftMarkdownParseOffsets(renderedHtml, response.data.page_start || 0);
-
-                    await nextTick();
-                    await loadAndRenderCodeBlocks(false);
+                const cached=type==='doc'?selectedDocRawContent.value:selectedCodeRawContent.value;
+                const response=cached && sourceContexts.has(type+':'+file)
+                    ? {data:{status:'success',content:cached}}
+                    : await axios.get('/project/file-content',{params:{path:projectPath.value,filename:file,type},signal:abort.signal});
+                if (epoch !== sourceLoadEpoch[type] || file !== (type==='doc'?selectedDocFile.value:selectedCodeFile.value)) return;
+                if (response.data.status !== 'success') throw new Error(response.data.message || '原文不可用');
+                const source=normalizeSource(response.data.content || '',type),context=describeSource(source,{file,projectId:new URLSearchParams(location.search).get('project_id'),type});
+                sourceContexts.set(type+':'+file,context);
+                let pages;
+                if (type === 'doc') pages = getMarkdownPages(source);
+                else {
+                    pages=[];let start=0, offset=0, count=0;
+                    for (const char of source) {offset++;if(char==='\n' && ++count===500){pages.push({start,end:offset});start=offset;count=0;}}
+                    if(start<offset || !pages.length)pages.push({start,end:offset});
                 }
-            } catch (error) {
-                console.error('查询代码文档失败:', error);
-                ElMessage.error(`查询代码文档失败: ${error.message}`);
-            }
-        }
-
-        const codeFileHandleCurrentChange = (val) => {
-            codePage.value = val
-            fetchCodeFiles()
-        }
-
-        const fetchDocFiles = async () => {
-            try {
-                const fileName = selectedDocFile.value;
-                const response = await axios.get('/project/file-content', {
-                    params: {
-                        path: projectPath.value,
-                        filename: fileName,
-                        type: 'doc',
-                        page: docPage.value
-                    }
-                });
-
-                if (response.data.status === 'success') {
-                    const renderedHtml = await renderMarkdown(response.data.content || '');
-                    docPageRanges.value = response.data.pagination?.page_ranges || [];
-                    currentDocPage.value = response.data.pagination?.page || 1;
-                    selectedDocContent.value = shiftMarkdownParseOffsets(renderedHtml, response.data.page_start || 0);
-                    docTotal.value = response.data.pagination?.total_pages;
-
-                    await nextTick();
-                    await loadAndRenderDocBlocks(false);
+                const current=Math.max(1,Math.min(Number(page)||1,pages.length));
+                const range=pages[current-1];
+                const options={context,offsetBase:range.start};
+                const html=type==='doc'?renderMarkdownSync(source,{...options,fullSource:source,pageStart:range.start,pageEnd:range.end}):formatCodeWithLineNumbers(createOffsetIndex(source).slice(range.start,range.end),options);
+                if(epoch!==sourceLoadEpoch[type])return;
+                disposePane(type);
+                if(type==='doc') {
+                    selectedDocRawContent.value=source;selectedDocContent.value=html;
+                    docPageRanges.value=pages;docPage.value=current;currentDocPage.value=current;docTotal.value=pages.length;
+                } else {
+                    selectedCodeRawContent.value=source;selectedCodeContent.value=html;
+                    codePageRanges.value=pages;codePage.value=current;currentCodePage.value=current;codeTotal.value=pages.length;
+                    codePageStartLine.value=createOffsetIndex(source).slice(0,range.start).split('\n').length;
                 }
-            } catch (error) {
-                console.error('查询需求文档失败:', error);
-                ElMessage.error(`查询需求文档失败: ${error.message}`);
-            }
-        }
-
-        const docFileHandleCurrentChange = (val) => {
-            docPage.value = val
-            fetchDocFiles()
-        }
-
-        const fetchFilePage = async (fileName, fileType, pageNumber = 1) => {
-            const response = await axios.get('/project/file-content', {
-                params: {
-                    path: projectPath.value,
-                    filename: fileName,
-                    type: fileType,
-                    page: pageNumber
-                }
-            });
-            if (response.data.status !== 'success') {
-                throw new Error(response.data.message || '加载分页内容失败');
-            }
-            return response.data;
+                await nextTick();
+                if(epoch!==sourceLoadEpoch[type])return;
+                controllerFor(type);
+                await refreshPaneHighlights(type,false);
+                if(epoch===sourceLoadEpoch[type]){if(type==='doc')highlightDocKeyword();else highlightCodeKeyword();}
+            } catch(error) {if(!abort.signal.aborted && epoch===sourceLoadEpoch[type])ElMessage.error(`加载文件失败: ${error.message}`);}
         };
-
-        const ensureCurrentRawFileContent = async (fileType) => {
-            if (fileType === 'doc') {
-                if (!selectedDocFile.value) return '';
-                if (!selectedDocRawContent.value) {
-                    selectedDocRawContent.value = await fetchRawFileContentOnly(selectedDocFile.value, 'doc');
-                }
-                return selectedDocRawContent.value;
-            }
-            if (!selectedCodeFile.value) return '';
-            if (!selectedCodeRawContent.value) {
-                selectedCodeRawContent.value = await fetchRawFileContentOnly(selectedCodeFile.value, 'code');
-            }
-            return selectedCodeRawContent.value;
+        const focusPageInfo = computed(() => Object.fromEntries(['doc','code'].map(type=>{
+            const focus=paneFocus[type], file=type==='doc'?selectedDocFile.value:selectedCodeFile.value;
+            const pages=type==='doc'?docPageRanges.value:codePageRanges.value;
+            const current=type==='doc'?currentDocPage.value:currentCodePage.value;
+            const indices=focus?.file===file?pages.flatMap((page,index)=>page.end>focus.start && page.start<focus.end?[index+1]:[]):[];
+            return [type,{pages:indices,total:indices.length,position:indices.indexOf(current)+1}];
+        })));
+        const stepFocusPage = async (type,direction) => {
+            const focus=paneFocus[type],state=focusPageInfo.value[type];
+            if(!focus || !state.total)return;
+            const next=state.position?Math.min(state.total-1,Math.max(0,state.position-1+direction)):direction<0?state.total-1:0;
+            const intent=paneNavigationEpoch[type];
+            await loadPanePage(type,focus.file,state.pages[next]);
+            if(intent===paneNavigationEpoch[type] && paneFocus[type]===focus)controllerFor(type)?.scroll(focus.start,focus.end);
         };
-
-        const renderDocPage = async (pageNumber = 1, targetFile = null) => {
-            const fileName = targetFile || selectedDocFile.value;
-            if (!fileName) {
-                currentDocPage.value = 1;
-                selectedDocContent.value = '';
-                return;
-            }
-            const pageResponse = await fetchFilePage(fileName, 'doc', pageNumber);
-            const renderedHtml = await renderMarkdown(pageResponse.content || '');
-            docPageRanges.value = pageResponse.pagination?.page_ranges || [];
-            currentDocPage.value = pageResponse.pagination?.page || 1;
-            selectedDocContent.value = shiftMarkdownParseOffsets(renderedHtml, pageResponse.page_start || 0);
-
-            await nextTick();
-            await loadAndRenderDocBlocks(false);
-        };
-
-        const renderCodePage = async (pageNumber = 1, targetFile = null) => {
-            const fileName = targetFile || selectedCodeFile.value;
-            if (!fileName) {
-                currentCodePage.value = 1;
-                codePageStartLine.value = 1;
-                selectedCodeContent.value = '';
-                return;
-            }
-            const pageResponse = await fetchFilePage(fileName, 'code', pageNumber);
-            const renderedHtml = formatCodeWithLineNumbers(pageResponse.content || '');
-            codePageRanges.value = pageResponse.pagination?.page_ranges || [];
-            currentCodePage.value = pageResponse.pagination?.page || 1;
-            codePageStartLine.value = pageResponse.start_line || 1;
-            selectedCodeContent.value = shiftMarkdownParseOffsets(renderedHtml, pageResponse.page_start || 0);
-
-            await nextTick();
-            await loadAndRenderCodeBlocks(false);
+        const fetchDocFiles = () => loadPanePage('doc',selectedDocFile.value,docPage.value);
+        const fetchCodeFiles = () => loadPanePage('code',selectedCodeFile.value,codePage.value);
+        const docFileHandleCurrentChange = page => {docPage.value=page;return fetchDocFiles();};
+        const codeFileHandleCurrentChange = page => {codePage.value=page;return fetchCodeFiles();};
+        const renderDocPage = (page=1,file=selectedDocFile.value) => loadPanePage('doc',file,page);
+        const renderCodePage = (page=1,file=selectedCodeFile.value) => loadPanePage('code',file,page);
+        const ensureCurrentRawFileContent = async type => {
+            const file=type==='doc'?selectedDocFile.value:selectedCodeFile.value;
+            const target=type==='doc'?selectedDocRawContent:selectedCodeRawContent;
+            if(!file)return '';
+            if(target.value)return target.value;
+            const content=await fetchRawFileContentOnly(file,type);
+            if(file===(type==='doc'?selectedDocFile.value:selectedCodeFile.value))target.value=content;
+            return content;
         };
 
         // ========== 通用高亮函数：currentIdx 为当前命中的序号（页内） ==========
-        const highlightKeywordInContainer = (containerSelector, keyword, markClass, currentIdx = 0) => {
-          const container = document.querySelector(containerSelector);
-          if (!container || !keyword) return 0;
-
-          // 清除旧高亮
-          container.querySelectorAll(`mark.${markClass}`).forEach((m) => {
-            m.replaceWith(document.createTextNode(m.textContent));
-          });
-          container.normalize();
-
-          const escaped = keyword.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-          const regex = new RegExp(`(${escaped})`, 'gi');
-          const marks = [];
-
-          // 只遍历文本节点，避免被标签/行号隔断
-          const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
-          const textNodes = [];
-          while (walker.nextNode()) {
-            if (regex.test(walker.currentNode.nodeValue)) textNodes.push(walker.currentNode);
-            regex.lastIndex = 0;
-          }
-
-          for (const node of textNodes) {
-            const frag = document.createDocumentFragment();
-            let last = 0;
-            node.nodeValue.replace(regex, (match, g1, offset) => {
-              frag.appendChild(document.createTextNode(node.nodeValue.slice(last, offset)));
-              const mark = document.createElement('mark');
-              mark.className = markClass;
-              mark.style.background = '#ffe58f';
-              mark.textContent = g1;
-              frag.appendChild(mark);
-              marks.push(mark);
-              last = offset + g1.length;
+        const searchEpoch={doc:0,code:0},searchNavigationEpoch={doc:0,code:0};
+        let searchHighlightStyle=null;
+        const clearSearchPaint = type => {
+            globalThis.CSS?.highlights?.delete(`project-search-${type}`);
+            globalThis.CSS?.highlights?.delete(`project-search-current-${type}`);
+            document.querySelectorAll(`.source-search-layer[data-type="${type}"]`).forEach(layer=>layer.remove());
+        };
+        const collectSearchHits = (source,keyword,pages) => {
+            const escaped=keyword.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+            const regex=new RegExp(escaped,'gi'),index=createOffsetIndex(source),groups=new Map();
+            for(const match of source.matchAll(regex)) {
+                const start=index.toCodePoint(match.index),end=index.toCodePoint(match.index+match[0].length);
+                let low=0,high=pages.length;
+                while(low<high){const middle=(low+high)>>>1;if(pages[middle].end>start)high=middle;else low=middle+1;}
+                const page=Math.min(low+1,pages.length || 1);
+                if(!groups.has(page))groups.set(page,{page,count:0,ranges:[]});
+                const group=groups.get(page);group.count++;group.ranges.push({start,end});
+            }
+            return [...groups.values()];
+        };
+        // Source-based search keeps text nodes and KaTeX internals untouched.
+        const highlightKeywordInContainer = (containerSelector,keyword,markClass,currentIdx=0) => {
+            const type=markClass==='doc-hit'?'doc':'code';clearSearchPaint(type);
+            if(!keyword)return 0;
+            const container=document.querySelector(containerSelector);
+            const root=container?.querySelector('[data-source-rendering="mapped-v2"]');
+            if(!root)return 0;
+            const page=type==='doc'?currentDocPage.value:currentCodePage.value;
+            const group=(type==='doc'?docSearchHits.value:codeSearchHits.value).find(hit=>hit.page===page);
+            if(!group)return 0;
+            const all=[],current=[];
+            group.ranges.forEach((hit,index)=>{
+                const ranges=domRangesForSource(root,hit.start,hit.end);
+                (index===currentIdx?current:all).push(...ranges);
             });
-            frag.appendChild(document.createTextNode(node.nodeValue.slice(last)));
-            node.replaceWith(frag);
-          }
-
-          // 滚动到当前处，当前处用深色标出
-          const target = marks[currentIdx] || marks[0];
-          if (target) {
-            const containerRect = container.getBoundingClientRect();
-            const targetRect = target.getBoundingClientRect();
-            container.scrollTop = container.scrollTop + (targetRect.top - containerRect.top) - container.clientHeight / 3;
-            target.style.background = '#ffa940';
-          }
-          return marks.length;
+            if(globalThis.CSS?.highlights && globalThis.Highlight) {
+                const normal=new Highlight(...all),active=new Highlight(...current);
+                normal.priority=2;active.priority=3;
+                CSS.highlights.set(`project-search-${type}`,normal);CSS.highlights.set(`project-search-current-${type}`,active);
+                if(!searchHighlightStyle) {
+                    searchHighlightStyle=document.createElement('style');
+                    searchHighlightStyle.textContent=['doc','code'].map(t=>`::highlight(project-search-${t}){background:#ffe58f}::highlight(project-search-current-${t}){background:#ffa940}`).join('');
+                    document.head.append(searchHighlightStyle);
+                }
+            } else {
+                const bounds=root.getBoundingClientRect(),layer=document.createElement('div'),seen=new Set();
+                layer.className='source-search-layer';layer.dataset.type=type;
+                layer.style.cssText='position:absolute;inset:0;pointer-events:none;z-index:3;mix-blend-mode:multiply';
+                for(const [ranges,color] of [[all,'#ffe58f'],[current,'#ffa940']])for(const range of ranges)for(const rect of range.getClientRects()) {
+                    const key=[rect.left,rect.top,rect.width,rect.height].join(':');if(!rect.width || !rect.height || seen.has(key))continue;seen.add(key);
+                    const mark=document.createElement('span');mark.style.cssText=`position:absolute;pointer-events:none;left:${rect.left-bounds.left}px;top:${rect.top-bounds.top}px;width:${rect.width}px;height:${rect.height}px;background:${color}`;layer.append(mark);
+                }
+                root.append(layer);
+            }
+            const target=current[0];
+            if(target){const bounds=container.getBoundingClientRect(),rect=target.getBoundingClientRect();container.scrollTo({top:Math.max(0,container.scrollTop+rect.top-bounds.top-container.clientHeight/3),behavior:'smooth'});}
+            return group.count;
         };
 
         // ========== doc 搜索 ==========
@@ -2167,44 +1938,30 @@ const app = createApp({
 
         // 跳到 hits 第 idx 页的第 markIdx 处
         const goToDocHit = async (idx, markIdx = 0) => {
+          const epoch=searchEpoch.doc,navigation=++searchNavigationEpoch.doc;if(!docSearchHits.value[idx])return;
           docHitIndex.value = idx;
           docHitMarkIdx.value = markIdx;
           const hit = docSearchHits.value[idx];
           await renderDocPage(hit.page, selectedDocFile.value);
+          if(epoch!==searchEpoch.doc || navigation!==searchNavigationEpoch.doc)return;
           docPage.value = hit.page
           await nextTick();
           highlightDocKeyword();
         };
 
         const searchDocContent = async () => {
-          const keyword = docSearchKeyword.value.trim();
-          if (!keyword || !selectedDocFile.value) return;
-          docSearching.value = true;
-          try {
-            const response = await axios.get('/project/file-search', {
-              params: {
-                path: projectPath.value,
-                filename: selectedDocFile.value,
-                type: 'doc',
-                keyword: keyword
-              }
-            });
-            if (response.data.status === 'success') {
-              docSearchHits.value = response.data.data.hits || [];
-              if (docSearchHits.value.length) {
-                await goToDocHit(0, 0);
-              } else {
-                ElMessage.warning('未找到相关内容');
-              }
-            } else {
-              ElMessage.error(response.data.message || '搜索失败');
-            }
-          } catch (error) {
-            console.error('搜索文档失败：', error);
-            ElMessage.error('搜索文档失败');
-          } finally {
-            docSearching.value = false;
-          }
+            const keyword=docSearchKeyword.value.trim(),file=selectedDocFile.value;
+            if(!keyword || !file)return;
+            const epoch=++searchEpoch.doc;docSearching.value=true;
+            try {
+                const source=await ensureCurrentRawFileContent('doc');
+                if(epoch!==searchEpoch.doc || file!==selectedDocFile.value)return;
+                docSearchHits.value=collectSearchHits(source,keyword,docPageRanges.value);
+                clearSearchPaint('doc');
+                if(docSearchHits.value.length)await goToDocHit(0,0);
+                else { docHitIndex.value=-1;docHitMarkIdx.value=0;ElMessage.warning('未找到相关内容'); }
+            } catch(error) {if(epoch===searchEpoch.doc)ElMessage.error(`搜索失败：${error.message}`);}
+            finally {if(epoch===searchEpoch.doc)docSearching.value=false;}
         };
 
         // 上一个/下一个：先页内走，走完翻页，末尾循环
@@ -2229,6 +1986,7 @@ const app = createApp({
         };
 
         const resetDocSearch = () => {
+          searchEpoch.doc++;searchNavigationEpoch.doc++;docSearching.value=false;clearSearchPaint('doc');
           docSearchHits.value = [];
           docHitIndex.value = -1;
           docHitMarkIdx.value = 0;
@@ -2258,44 +2016,30 @@ const app = createApp({
         };
 
         const goToCodeHit = async (idx, markIdx = 0) => {
+          const epoch=searchEpoch.code,navigation=++searchNavigationEpoch.code;if(!codeSearchHits.value[idx])return;
           codeHitIndex.value = idx;
           codeHitMarkIdx.value = markIdx;
           const hit = codeSearchHits.value[idx];
           await renderCodePage(hit.page, selectedCodeFile.value);
+          if(epoch!==searchEpoch.code || navigation!==searchNavigationEpoch.code)return;
           codePage.value = hit.page;
           await nextTick();
           highlightCodeKeyword();
         };
 
         const searchCodeContent = async () => {
-          const keyword = codeSearchKeyword.value.trim();
-          if (!keyword || !selectedCodeFile.value) return;
-          codeSearching.value = true;
-          try {
-            const response = await axios.get('/project/file-search', {
-              params: {
-                path: projectPath.value,
-                filename: selectedCodeFile.value,
-                type: 'code',
-                keyword: keyword
-              }
-            });
-            if (response.data.status === 'success') {
-              codeSearchHits.value = response.data.data.hits || [];
-              if (codeSearchHits.value.length) {
-                await goToCodeHit(0, 0);
-              } else {
-                ElMessage.warning('未找到相关内容');
-              }
-            } else {
-              ElMessage.error(response.data.message || '搜索失败');
-            }
-          } catch (error) {
-            console.error('搜索代码失败：', error);
-            ElMessage.error('搜索代码失败');
-          } finally {
-            codeSearching.value = false;
-          }
+            const keyword=codeSearchKeyword.value.trim(),file=selectedCodeFile.value;
+            if(!keyword || !file)return;
+            const epoch=++searchEpoch.code;codeSearching.value=true;
+            try {
+                const source=await ensureCurrentRawFileContent('code');
+                if(epoch!==searchEpoch.code || file!==selectedCodeFile.value)return;
+                codeSearchHits.value=collectSearchHits(source,keyword,codePageRanges.value);
+                clearSearchPaint('code');
+                if(codeSearchHits.value.length)await goToCodeHit(0,0);
+                else { codeHitIndex.value=-1;codeHitMarkIdx.value=0;ElMessage.warning('未找到相关内容'); }
+            } catch(error) {if(epoch===searchEpoch.code)ElMessage.error(`搜索失败：${error.message}`);}
+            finally {if(epoch===searchEpoch.code)codeSearching.value=false;}
         };
 
         const jumpToCodeHit = async (step) => {
@@ -2318,6 +2062,7 @@ const app = createApp({
         };
 
         const resetCodeSearch = () => {
+          searchEpoch.code++;searchNavigationEpoch.code++;codeSearching.value=false;clearSearchPaint('code');
           codeSearchHits.value = [];
           codeHitIndex.value = -1;
           codeHitMarkIdx.value = 0;
@@ -2334,7 +2079,7 @@ const app = createApp({
           if (!showAlignmentSearch.value && alignmentSearchKeyword.value) {
             alignmentSearchKeyword.value = '';
             alignmentPage.value = 1;
-            await fetchAlignmentsSidebarPage(); // 收起时恢复完整列表
+            await fetchAlignmentSidebarPage(); // 收起时恢复完整列表
           }
         };
 
@@ -2500,38 +2245,35 @@ const app = createApp({
             return [pages.length - 1];
         };
 
-        const getDocElementsInCurrentPageForRange = (docRange) => {
-            if (!docRange) return [];
-            const start = Number(docRange.start);
-            const end = Number(docRange.end);
-            if (!Number.isFinite(start) || !Number.isFinite(end)) return [];
-
-            const docPanel = document.querySelector('.content-text-doc');
-            const blockElements = docPanel
-                ? Array.from(docPanel.querySelectorAll('.highlight-block[data-type="doc"]'))
-                    .filter(el => {
-                        const range = getElementNumericRange(el);
-                        return range && hasStrictRangeOverlap(range.start, range.end, start, end);
-                    })
-                : [];
-            const highlightElements = findIntersectingHighlightElements(start, end);
-            const parseElements = findIntersectingParseElements(start, end);
-            return [...new Set([...blockElements, ...highlightElements, ...parseElements])];
+        const verifyNavigationSourceRange = async (value, type, file) => {
+            const source = await ensureCurrentRawFileContent(type);
+            const context = sourceContexts.get(type + ':' + file);
+            const result = context && adaptSourceRange(value, source, context, { kind: type });
+            if (!result || !result.status.startsWith('verified')) {
+                ElMessage.warning('此范围的行号或字符偏移无效，无法定位');
+                return false;
+            }
+            return result.value;
         };
 
+        const getDocElementsInCurrentPageForRange = range => controllerFor('doc')?.elements(Number(range.start),Number(range.end)) || [];
+
         const ensureDocFileAndPageForRange = async (docRange) => {
+            const intent=paneNavigationEpoch.doc;
             const fileName = getDocRangeFile(docRange);
             if (!fileName) return [];
 
             if (selectedDocFile.value !== fileName) {
-                await fetchFileContent(fileName, 'doc');
+                await fetchFileContent(fileName, 'doc', true);
             }
 
+            if(intent!==paneNavigationEpoch.doc || selectedDocFile.value!==fileName)return [];
+            docRange=await verifyNavigationSourceRange(docRange,'doc',fileName);
+            if(!docRange)return [];
+            if(intent!==paneNavigationEpoch.doc)return [];
+
             const candidatePages = getDocPageIndicesForRange(docRange.start, docRange.end);
-            const currentIndex = currentDocPage.value - 1;
-            const orderedPages = candidatePages.includes(currentIndex)
-                ? [currentIndex, ...candidatePages.filter(index => index !== currentIndex)]
-                : candidatePages;
+            const orderedPages = candidatePages;
 
             for (const pageIndex of orderedPages) {
                 if (currentDocPage.value !== pageIndex + 1) {
@@ -2542,6 +2284,7 @@ const app = createApp({
                     await nextTick();
                 }
 
+                if(intent!==paneNavigationEpoch.doc || selectedDocFile.value!==fileName)return [];
                 const elements = getDocElementsInCurrentPageForRange(docRange);
                 if (elements.length > 0) {
                     return elements;
@@ -2552,31 +2295,7 @@ const app = createApp({
             return getDocElementsInCurrentPageForRange(docRange);
         };
 
-        const getCodeElementsInCurrentFileForRange = (codeRange) => {
-            if (!codeRange) return [];
-            const start = Number(codeRange.start);
-            const end = Number(codeRange.end);
-            if (!Number.isFinite(start) || !Number.isFinite(end)) return [];
-            const codePanel = document.querySelector('.content-text-code');
-            const allBlockElements = codePanel
-                ? Array.from(codePanel.querySelectorAll('.highlight-block[data-type="code"]'))
-                : [];
-            const exactBlockElements = allBlockElements.filter(el => {
-                const blockStart = Number(el.getAttribute('data-range-start'));
-                const blockEnd = Number(el.getAttribute('data-range-end'));
-                return blockStart === start && blockEnd === end;
-            });
-            const containingBlockElements = exactBlockElements.length > 0
-                ? exactBlockElements
-                : allBlockElements.filter(el => {
-                    const blockStart = Number(el.getAttribute('data-range-start'));
-                    const blockEnd = Number(el.getAttribute('data-range-end'));
-                    return Number.isFinite(blockStart) && Number.isFinite(blockEnd) &&
-                        blockStart <= start && blockEnd >= end;
-                });
-            const highlightElements = findIntersectingCodeHighlightElements(start, end);
-            return [...new Set([...containingBlockElements, ...highlightElements])];
-        };
+        const getCodeElementsInCurrentFileForRange = range => controllerFor('code')?.elements(Number(range.start),Number(range.end)) || [];
 
         const getCodePageIndicesForRange = (start, end) => {
             const pages = codePageRanges.value || [];
@@ -2601,11 +2320,17 @@ const app = createApp({
         };
 
         const ensureCodeFileForRange = async (codeRange) => {
+            const intent=paneNavigationEpoch.code;
             const fileName = getCodeRangeFile(codeRange);
             if (!fileName) return [];
             if (selectedCodeFile.value !== fileName) {
-                await fetchFileContent(fileName, 'code');
+                await fetchFileContent(fileName, 'code', true);
             }
+
+            if(intent!==paneNavigationEpoch.code || selectedCodeFile.value!==fileName)return [];
+            codeRange=await verifyNavigationSourceRange(codeRange,'code',fileName);
+            if(!codeRange)return [];
+            if(intent!==paneNavigationEpoch.code)return [];
 
             // 兼容修复前导入的数据：旧记录只有行号，没有跳转所需的字符偏移。
             let rangeStart = Number(codeRange.start);
@@ -2624,10 +2349,7 @@ const app = createApp({
             }
 
             const candidatePages = getCodePageIndicesForRange(rangeStart, rangeEnd);
-            const currentIndex = currentCodePage.value - 1;
-            const orderedPages = candidatePages.includes(currentIndex)
-                ? [currentIndex, ...candidatePages.filter(index => index !== currentIndex)]
-                : candidatePages;
+            const orderedPages = candidatePages;
 
             for (const pageIndex of orderedPages) {
                 if (currentCodePage.value !== pageIndex + 1) {
@@ -2638,6 +2360,7 @@ const app = createApp({
                     await nextTick();
                 }
 
+                if(intent!==paneNavigationEpoch.code || selectedCodeFile.value!==fileName)return [];
                 const elements = getCodeElementsInCurrentFileForRange(codeRange);
                 if (elements.length > 0) {
                     return elements;
@@ -3258,7 +2981,13 @@ const app = createApp({
             }
         };
 
-        const fetchFileContent = async (fileName, fileType) => {
+        const fetchFileContent = async (fileName, fileType, preserveNavigation=false) => {
+            if(fileType==='doc')resetDocSearch();else resetCodeSearch();
+            if(!preserveNavigation)paneNavigationEpoch[fileType]++;
+            sourceLoadEpoch[fileType]++; sourceLoadAbort[fileType]?.abort();
+            disposePane(fileType);
+            paneFocus[fileType]=null;
+            if(fileType==='doc'){selectedDocContent.value='';docPage.value=1;}else{selectedCodeContent.value='';codePage.value=1;}
             if (!projectPath.value) {
                 ElMessage.error("项目路径不存在，无法加载文件内容。");
                 return;
@@ -3317,7 +3046,9 @@ const app = createApp({
             if (response.data.status !== 'success') {
                 throw new Error(response.data.message || '加载文件内容失败');
             }
-            return regularizeFileContent(response.data.content, fileType);
+            const source=normalizeSource(response.data.content,fileType);
+            sourceContexts.set(fileType+':'+fileName,describeSource(source,{file:fileName,projectId:new URLSearchParams(location.search).get('project_id'),type:fileType}));
+            return source;
         };
 
         const resetManualAlignFromBlock = () => {
@@ -3362,7 +3093,8 @@ const app = createApp({
             const { startLine, endLine } = convertOffsetToLineNumbers(
                 docFileContent,
                 resolved.start,
-                resolved.end
+                resolved.end,
+                'doc'
             );
             resolved.startLine = startLine;
             resolved.endLine = endLine;
@@ -3428,8 +3160,8 @@ const app = createApp({
             const blockStartLine = Array.isArray(block.range) ? Number(block.range[0]) : Number(block.startLine);
             const blockEndLine = Array.isArray(block.range) ? Number(block.range[1]) : Number(block.endLine);
             let content = block.code || block.content || '';
-            let start = Number(block.start);
-            let end = Number(block.end);
+            let start = block.start == null ? NaN : Number(block.start);
+            let end = block.end == null ? NaN : Number(block.end);
             const codeFileContent = (fileName === selectedCodeFile.value && selectedCodeRawContent.value)
                 ? selectedCodeRawContent.value
                 : await fetchRawFileContentOnly(fileName, 'code');
@@ -3439,7 +3171,7 @@ const app = createApp({
                 end = offsets.end;
             }
             if (!content) {
-                content = codeFileContent.slice(start, end);
+                content = sliceFileSource(codeFileContent, start, end, 'code');
             }
             return {
                 documentId: fileName,
@@ -3449,6 +3181,7 @@ const app = createApp({
                 startLine: blockStartLine,
                 endLine: blockEndLine,
                 content,
+                ...metadataForExistingRange({ ...block, filename: fileName, start, end, content }, codeFileContent, 'code', fileName),
             };
         };
 
@@ -3461,7 +3194,7 @@ const app = createApp({
             let content = currentSelection.value.content || '';
             if (!content && Number.isFinite(start) && Number.isFinite(end)) {
                 const codeFileContent = await getSelectionRawContent(currentSelection.value);
-                content = codeFileContent.slice(start, end);
+                content = sliceFileSource(codeFileContent, start, end, 'code');
             }
             return {
                 documentId: fileName,
@@ -3471,6 +3204,7 @@ const app = createApp({
                 startLine,
                 endLine,
                 content,
+                ...metadataForExistingRange({ ...currentSelection.value, filename: fileName, start, end, content }, await getSelectionRawContent(currentSelection.value), 'code', fileName),
             };
         };
 
@@ -3832,7 +3566,7 @@ const app = createApp({
               type: 'code',
               documentId: selectedCodeFile.value,
               start: 0,
-              end: content.length,
+              end: createOffsetIndex(content).length,
               startLine: 1,
               endLine: lineCount,
               content
@@ -5242,21 +4976,26 @@ const app = createApp({
         const handleDocSelection = async (event) => {
             const selection = window.getSelection();
             //console.log("User selection:", selection ? selection.toString() : 'null');
-            if (!selection || selection.toString().trim() === '') return;
+            if (!selection || !selection.rangeCount || selection.isCollapsed) return;
 
             const range = selection.getRangeAt(0);
             const editorDiv = document.querySelector('.content-text-doc');
 
             if (editorDiv && editorDiv.contains(range.commonAncestorContainer)) {
-                const [start, end] = getSourceDocumentRange(editorDiv, range);
+                let start, end;
+                try { [start, end] = getSourceDocumentRange(editorDiv, range); }
+                catch (error) { ElMessage.warning(error.message); return; }
                 if (end - start > 0) {
+                    const file=selectedDocFile.value,metadata=selectionSourceMetadata('doc');
                     const docContent = await ensureCurrentRawFileContent('doc');
+                    if(file!==selectedDocFile.value || metadata._sourceContext.contentRevision!==sourceContexts.get('doc:'+file)?.contentRevision)return;
                     currentSelection.value = {
                         type: 'doc',
+                        ...metadata,
                         documentId: selectedDocFile.value,
                         start,
                         end,
-                        content: docContent.slice(start, end)
+                        content: sliceFileSource(docContent, start, end, 'doc')
                     };
                     await ensureProjectAlignmentsLoaded();
                     resetManualAlignFromBlock();
@@ -5279,8 +5018,10 @@ const app = createApp({
                 let blockData = {};
                 if (selectionType === 'doc') {
                     blockData = {
+                        ...currentSelection.value,
                         name: customBlockName || extractPlainTextFromMarkdown(currentSelection.value.content || '', 40) || '需求块',
                         filename: currentSelection.value.documentId,
+                        _sourceContext: currentSelection.value._sourceContext,
                         start: currentSelection.value.start,
                         end: currentSelection.value.end,
                         content: currentSelection.value.content
@@ -5292,6 +5033,7 @@ const app = createApp({
                         currentSelection.value.end
                     );
                     blockData = {
+                        ...currentSelection.value,
                         name: customBlockName || getCodeBlockFunctionName(currentCodeSelectionBlock.value || { content: currentSelection.value.content }),
                         file: currentSelection.value.documentId,
                         range: [startLine, endLine],
@@ -5344,6 +5086,7 @@ const app = createApp({
                     blockData: {
                         name: extractPlainTextFromMarkdown(currentSelection.value.content || '', 40) || '需求块',
                         filename: currentSelection.value.documentId,
+                        _sourceContext: currentSelection.value._sourceContext,
                         start: currentSelection.value.start,
                         end: currentSelection.value.end,
                         content: currentSelection.value.content
@@ -5422,7 +5165,7 @@ const app = createApp({
                             
                             // 从原始文档内容中提取对应范围的文本
                             const docFileContent = await ensureCurrentRawFileContent('doc');
-                            const selectedText = docFileContent.substring(startOffset, endOffset);
+                            const selectedText = sliceFileSource(docFileContent, startOffset, endOffset, 'doc');
                             const extractedName = extractPlainTextFromMarkdown(selectedText, 20);
                             newAlignmentName.value = extractedName;
                         } else {
@@ -5664,9 +5407,7 @@ const app = createApp({
             if (!issueId) return;
             nextTick(() => {
                 const el = document.getElementById(`issue-row-${issueId}`);
-                if (el) {
-                    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                }
+                if (el) scrollWithin(el,el.closest('.alignment-list,.el-scrollbar__wrap') || el.parentElement);
             });
         };
 
@@ -5776,6 +5517,7 @@ const app = createApp({
 
             if (blockType.value === 'doc') {
                 const range = {
+                    ...block, content:block.content,
                     documentId: block.filename,
                     filename: block.filename,
                     start: block.start,
@@ -5797,6 +5539,7 @@ const app = createApp({
 
             const offsets = getOffsetsFromLineRange(content, block.range[0], block.range[1]);
             const range = {
+                ...block, content:createOffsetIndex(content).slice(offsets.start,offsets.end),
                 documentId: block.file,
                 filename: block.file,
                 start: offsets.start,
@@ -5917,28 +5660,55 @@ const app = createApp({
             showBlockContextMenu(event, block, type);
         };
 
+        const selectSourceAtom = async event => {
+            const atom=event.target.closest('[data-source-atom]');
+            if(!atom || atom.dataset.sourceAtom==='break')return false;
+            const pane=atom.closest('.content-text-doc,.content-text-code');
+            if(!pane || !pane.querySelector('[data-source-rendering="mapped-v2"]')?.contains(atom))return false;
+            event.preventDefault();
+            const range=document.createRange();range.selectNode(atom);
+            const selection=window.getSelection();selection.removeAllRanges();selection.addRange(range);
+            await (pane.matches('.content-text-code')?handleCodeSelection(event):handleDocSelection(event));
+            return true;
+        };
+        const handleSourceKeydown = event => {
+            if((event.key==='Enter' || event.key===' ') && event.target.matches('[data-source-atom]'))selectSourceAtom(event);
+            if(event.key==='Escape' && !event.target.closest('input,textarea,[contenteditable="true"]'))cancelSelection();
+        };
         // 根据事件坐标获取高亮块
-        const getHighlightBlockAtEvent = (event) => {
-            const x = event.clientX;
-            const y = event.clientY;
-            
-            let container = null;
-            if (event.target.closest('.content-text-doc')) {
-                container = document.querySelector('.content-text-doc');
-            } else if (event.target.closest('.content-text-code')) {
-                container = document.querySelector('.content-text-code');
-            }
-            
-            if (!container) return null;
-
-            const highlights = container.querySelectorAll('.highlight-block');
-            for (const highlight of highlights) {
-                const rect = highlight.getBoundingClientRect();
-                if (x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) {
-                    return highlight;
-                }
-            }
-            return null;
+        const hitTarget = (record,type,records) => {
+            const target=document.createElement('span');
+            target.dataset.type=type;target.dataset.rangeStart=record.start;target.dataset.rangeEnd=record.end;
+            target.dataset.alignmentId=record.alignmentId || '';
+            target._sourceRecord=record;target._sourceCandidates=records;
+            return target;
+        };
+        const getHighlightBlockAtEvent = event => {
+            if(event._sourceChosenTarget)return event._sourceChosenTarget;
+            const type=event.target.closest('.content-text-doc')?'doc':event.target.closest('.content-text-code')?'code':null;
+            if(!type)return null;
+            const records=controllerFor(type)?.hit(event.clientX,event.clientY) || [];
+            const unique=[...new Map(records.map(r=>[r.alignmentId?`a:${r.alignmentId}`:r.id,r])).values()];
+            return unique.length?hitTarget(unique[0],type,unique):null;
+        };
+        const chooseHitTarget = async event => {
+            const target=getHighlightBlockAtEvent(event);if(!target)return null;
+            const all=target._sourceCandidates || [];
+            const records=rightSidebarMode.value==='block'?all.filter(r=>r.kind==='block'):all.filter(r=>r.alignmentId);
+            const candidates=records.length?records:all;
+            if(candidates.length<2){event._sourceChosenTarget=hitTarget(candidates[0],target.dataset.type,all);return event._sourceChosenTarget;}
+            const chosen=await new Promise(resolve=>{
+                let settled=false;
+                const finish=value=>{if(!settled){settled=true;resolve(value);}};
+                ElMessageBox({title:`此处关联 ${candidates.length} ${candidates.every(r=>r.kind==='block')?'个块':candidates.every(r=>r.alignmentId)?'条对齐关系':'个对象'}，请选择`,showConfirmButton:false,
+                    message:Vue.h('div',{class:'source-overlap-options'},candidates.map(record=>Vue.h('button',{
+                        type:'button',onClick:()=>{finish(record);ElMessageBox.close();},
+                    },`${record.kind==='block'?'块':record.kind==='review'?'纯代码审查':'对齐关系'} · ${record.label || record.id}`))),
+                    callback:()=>finish(null),
+                }).catch(()=>finish(null));
+            });
+            if(!chosen)return null;
+            event._sourceChosenTarget=hitTarget(chosen,target.dataset.type,all);return event._sourceChosenTarget;
         };
 
         const expandedAlignmentIds = ref([]);
@@ -5954,19 +5724,22 @@ const app = createApp({
 
         // 处理新高亮块的点击事件
         const handleHighlightBlockClick = async (event) => {
+            if(event.target.closest('a,button,input,textarea,select'))return;
+            if(event.altKey && await selectSourceAtom(event))return;
             // 若当前存在真实文本选中，则优先文本操作，不触发块联动跳转
-            const selectedText = window.getSelection()?.toString() || '';
-            if (selectedText.trim() !== '') {
+            const selection = window.getSelection();
+            if (selection?.rangeCount && !selection.isCollapsed) {
                 return;
             }
 
-            const target = getHighlightBlockAtEvent(event);
-            if (!target) return;
+            const target = await chooseHitTarget(event);
+            if (!target) {if(event.type==='click')await selectSourceAtom(event);return;}
 
             const type = target.getAttribute('data-type');
             const rangeStart = parseInt(target.getAttribute('data-range-start'));
             const rangeEnd = parseInt(target.getAttribute('data-range-end'));
             let matchedBlockSidebarIndex = -1;
+            await revealSidebarBlock(target._sourceRecord?.block,type);
 
             // 块视图联动逻辑
             if (rightSidebarMode.value === 'block') {
@@ -6010,6 +5783,7 @@ const app = createApp({
 
             const alignmentIdAttr = target.getAttribute('data-alignment-id') || '';
             const alignmentIds = alignmentIdAttr.split(',').filter(id => id);
+            if(target._sourceRecord?.kind==='block'){await applyCurrentBlockYellow(target,type);return;}
             const alignmentId = alignmentIds[0] || null;
 
             let alignment = null;
@@ -6025,7 +5799,7 @@ const app = createApp({
                 }
             }
             
-            if (!alignment) return;
+            if (!alignment) {await applyCurrentBlockYellow(target,type);return;}
 
             // Calculate indices
             let docIndex = 0;
@@ -6057,6 +5831,7 @@ const app = createApp({
                 if (idx !== -1) codeIndex = idx;
             }
 
+            if(Number.isInteger(target._sourceRecord?.rangeIndex)){if(type==='doc')docIndex=target._sourceRecord.rangeIndex;else codeIndex=target._sourceRecord.rangeIndex;}
             await selectAlignment(alignment, docIndex, codeIndex);
             if (rightSidebarMode.value === 'block' && matchedBlockSidebarIndex !== -1) {
                 scrollToBlockInSidebar(matchedBlockSidebarIndex);
@@ -6064,7 +5839,9 @@ const app = createApp({
         };
 
         // 选中对齐关系的核心逻辑
+        let alignmentNavigationEpoch=0;
         const selectAlignment = async (alignment, docIndex = 0, codeIndex = 0) => {
+            const epoch=++alignmentNavigationEpoch;
             if (!alignment) return;
             currentSelectedAlignmentId.value = alignment.id;
             currentDocBlockIndex.value = docIndex;
@@ -6077,7 +5854,8 @@ const app = createApp({
 
             // statusFilters.value = ['unaligned', 'unreviewed', 'reviewed'];
             await nextTick();
-            scrollToAlignmentInSidebar(alignment.id);
+            await scrollToAlignmentInSidebar(alignment.id);
+            if(epoch!==alignmentNavigationEpoch)return;
 
             clearLinkedAll();
             applyAlignmentYellow(alignment.id);
@@ -6085,6 +5863,7 @@ const app = createApp({
             if (alignment.docRanges && alignment.docRanges.length > 0) {
                 const targetDocIndex = (docIndex >= 0 && docIndex < alignment.docRanges.length) ? docIndex : 0;
                 await applyDocYellowRange(alignment.docRanges[targetDocIndex]);
+                if(epoch!==alignmentNavigationEpoch)return;
             }
             if (alignment.codeRanges && alignment.codeRanges.length > 0) {
                 const targetCodeIndex = (codeIndex >= 0 && codeIndex < alignment.codeRanges.length) ? codeIndex : 0;
@@ -6098,11 +5877,40 @@ const app = createApp({
         };
 
         // 滚动侧边栏到指定对齐项
-        const scrollToAlignmentInSidebar = (alignmentId) => {
-            const element = document.getElementById(`alignment-item-${alignmentId}`);
-            if (element) {
-                element.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        const scrollWithin = (element,container) => {
+            if(!element || !container)return;
+            const a=element.getBoundingClientRect(),b=container.getBoundingClientRect();
+            container.scrollTo({top:Math.max(0,container.scrollTop+a.top-b.top-container.clientHeight/2+a.height/2),behavior:'smooth'});
+        };
+        const scrollToAlignmentInSidebar = async alignmentId => {
+            const intent=alignmentNavigationEpoch;
+            let element=document.getElementById(`alignment-item-${alignmentId}`);
+            if(!element && rightSidebarMode.value==='alignment') {
+                const response=await axios.get('/project/alignments',{params:{
+                    path:projectPath.value,project_id:new URLSearchParams(location.search).get('project_id'),
+                    view_mode:viewMode.value,selected_doc_file:selectedDocFile.value || '',selected_code_file:selectedCodeFile.value || '',
+                    keyword:alignmentSearchKeyword.value,status_filters:statusFilters.value.join(','),include_code_review:alignType.value==='code2req'?'reviewed_only':0,align_type:alignType.value,
+                }});
+                if(intent!==alignmentNavigationEpoch)return;
+                const rows=Array.isArray(response.data.data)?response.data.data:Object.values(response.data.data || {});
+                const index=rows.findIndex(item=>String(item.id)===String(alignmentId));
+                if(index>=0){alignmentPage.value=Math.floor(index/alignmentPageSize.value)+1;await fetchAlignmentSidebarPage();await nextTick();}
+                element=document.getElementById(`alignment-item-${alignmentId}`);
             }
+            if(intent!==alignmentNavigationEpoch)return;
+            if(element){scrollWithin(element,element.closest('.alignment-list,.el-scrollbar__wrap') || element.parentElement);applyAlignmentYellow(alignmentId);}
+        };
+        const revealSidebarBlock = async (block,type) => {
+            if(!block || rightSidebarMode.value!=='block')return;
+            blockType.value=type;
+            const file=type==='doc'?selectedDocFile.value:selectedCodeFile.value;
+            const response=await axios.get(`/api/get-${type}-blocks`,{params:{projectPath:projectPath.value,
+                project_id:new URLSearchParams(location.search).get('project_id'),filename:viewMode.value==='current'?file:''}});
+            const index=(response.data.data || []).findIndex(item=>String(item.id)===String(block.id));
+            if(index<0)return;
+            const size=type==='doc'?docBlockPageSize.value:codeBlockPageSize.value;
+            if(type==='doc')docBlockPage.value=Math.floor(index/size)+1;else codeBlockPage.value=Math.floor(index/size)+1;
+            await fetchSidebarBlocksPage();await nextTick();scrollToBlockInSidebar(index%size);
         };
 
         // 需求块导航
@@ -6182,19 +5990,8 @@ const app = createApp({
             }
         };
 
-        const clearDocYellow = () => {
-            if (linkedDocElement) {
-                linkedDocElement.classList.remove('linked-yellow');
-                linkedDocElement = null;
-            }
-        };
-
-        const clearCodeYellow = () => {
-            if (linkedCodeElement) {
-                linkedCodeElement.classList.remove('linked-yellow');
-                linkedCodeElement = null;
-            }
-        };
+        const clearDocYellow = () => {paneFocus.doc=null;paneNavigationEpoch.doc++;controllerFor('doc')?.setFocus([]);};
+        const clearCodeYellow = () => {paneFocus.code=null;paneNavigationEpoch.code++;controllerFor('code')?.setFocus([]);};
 
         const clearAlignmentYellow = () => {
             if (linkedAlignmentIdPersist) {
@@ -6212,6 +6009,7 @@ const app = createApp({
         };
 
         const cancelSelection = () => {
+            alignmentNavigationEpoch++;
             currentSelectedAlignmentId.value = null;
             currentDocBlockIndex.value = 0;
             currentCodeBlockIndex.value = 0;
@@ -6229,62 +6027,38 @@ const app = createApp({
             }
         };
 
-        const applyDocYellowRange = async (docRange) => {
-            if (!docRange) return;
-            clearDocYellow();
-            const candidates = await ensureDocFileAndPageForRange(docRange);
-            const targetStart = Number(docRange.start);
-            const targetEnd = Number(docRange.end);
-            const target = Number.isFinite(targetStart) && Number.isFinite(targetEnd)
-                ? pickBestElementForRange(candidates, targetStart, targetEnd, 'highlight-block')
-                : candidates[0] || null;
-            if (target) {
-
-                target.classList.add('linked-yellow');
-                linkedDocElement = target;
-
-                setTimeout(() => {
-                    target.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'start' });
-                }, 500)
-
-            }
+        const focusSourceRange = async (range,type) => {
+            if(!range)return;
+            const epoch=++paneNavigationEpoch[type];
+            paneFocus[type]=null;controllerFor(type)?.setFocus([]);
+            const file=range.filename || range.documentId || range.file;
+            const elements=await (type==='doc'?ensureDocFileAndPageForRange(range):ensureCodeFileForRange(range));
+            if(epoch!==paneNavigationEpoch[type])return;
+            if(!elements.length){ElMessage.warning('未找到可见原文，请检查文件或重新定位此范围');return;}
+            const source=type==='doc'?selectedDocRawContent.value:selectedCodeRawContent.value;
+            const checked=adaptSourceRange(range,source,sourceContexts.get(type+':'+file),{kind:type});
+            if(checked.status!=='verified')return;
+            const focus={start:checked.value.start,end:checked.value.end,file};
+            paneFocus[type]=focus;
+            const c=controllerFor(type);c?.setFocus([focus]);c?.scroll(focus.start,focus.end);
         };
-
-        const applyCodeYellowRange = async (codeRange) => {
-            if (!codeRange) return;
-            clearCodeYellow();
-            const candidates = await ensureCodeFileForRange(codeRange);
-            const target = candidates[0] || null;
-            if (target) {
-
-                target.classList.add('linked-yellow');
-                linkedCodeElement = target;
-
-                setTimeout(() => {
-                    target.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'start' });
-                }, 200)
-            }
-        };
-
-        // 对右键命中的当前块做浅黄色高亮（适用于未对齐块）
-        const applyCurrentBlockYellow = (target, type) => {
-            if (!target) return;
-            if (type === 'doc') {
-                clearDocYellow();
-                target.classList.add('linked-yellow');
-                linkedDocElement = target;
-            } else if (type === 'code') {
-                clearCodeYellow();
-                target.classList.add('linked-yellow');
-                linkedCodeElement = target;
-            }
-        };
+        const applyDocYellowRange = range => focusSourceRange(range,'doc');
+        const applyCodeYellowRange = range => focusSourceRange(range,'code');
+        const applyCurrentBlockYellow = (target,type) => focusSourceRange({
+            filename:type==='doc'?selectedDocFile.value:selectedCodeFile.value,
+            start:Number(target.getAttribute('data-range-start')),end:Number(target.getAttribute('data-range-end')),
+            content: sliceFileSource(type==='doc'?selectedDocRawContent.value:selectedCodeRawContent.value,Number(target.getAttribute('data-range-start')),Number(target.getAttribute('data-range-end'))),
+            _sourceContext:sourceContexts.get(type+':'+(type==='doc'?selectedDocFile.value:selectedCodeFile.value)),
+        },type);
 
         // 处理需求高亮块的右键点击事件
-        const handleHighlightBlockRightClick = (event) => {
+        const handleHighlightBlockRightClick = async (event) => {
+            if(event.target.closest('a,button,input,textarea,select'))return;
+            const selection=window.getSelection();
+            if(selection?.rangeCount && !selection.isCollapsed){event.preventDefault();await handleDocSelection(event);return;}
             event.preventDefault(); // 阻止默认右键菜单
             
-            const target = getHighlightBlockAtEvent(event);
+            const target = await chooseHitTarget(event);
             if (!target) return;
 
             const type = target.getAttribute('data-type');
@@ -6297,8 +6071,8 @@ const app = createApp({
             if (isNaN(rangeStart) || isNaN(rangeEnd)) return;
 
             // 查找与此高亮块对应的对齐关系
-            const correspondingAlignment = findAlignmentByDocRange(rangeStart, rangeEnd);
-            const block = findDocBlockByRange(rangeStart, rangeEnd);
+            const correspondingAlignment = target._sourceRecord?.alignment || null;
+            const block = target._sourceRecord?.block || findDocBlockByRange(rangeStart, rangeEnd);
             
             if (!correspondingAlignment) {
                 if (block) {
@@ -6333,9 +6107,12 @@ const app = createApp({
 
         // 代码高亮块右键菜单处理函数
         const handleCodeHighlightBlockRightClick = async (event) => {
+            if(event.target.closest('a,button,input,textarea,select'))return;
+            const selection=window.getSelection();
+            if(selection?.rangeCount && !selection.isCollapsed){event.preventDefault();await handleCodeSelection(event);return;}
             event.preventDefault(); // 阻止默认右键菜单
             
-            const target = getHighlightBlockAtEvent(event);
+            const target = await chooseHitTarget(event);
             if (!target) return;
 
             const type = target.getAttribute('data-type');
@@ -6349,8 +6126,8 @@ const app = createApp({
 
             await ensureCurrentRawFileContent('code');
             // 查找与此高亮块对应的对齐关系（返回第一个匹配的）
-            const correspondingAlignment = await findAlignmentByCodeRange(rangeStart, rangeEnd);
-            const block = findCodeBlockByRange(rangeStart, rangeEnd);
+            const correspondingAlignment = target._sourceRecord?.alignment || null;
+            const block = target._sourceRecord?.block || findCodeBlockByRange(rangeStart, rangeEnd);
             
             if (!correspondingAlignment) {
                 if (block) {
@@ -6449,166 +6226,14 @@ const app = createApp({
             });
         };
 
-        // 根据docRange查找文档中所有有交集的高亮元素
-        const findIntersectingHighlightElements = (start, end) => {
-            const docPanel = document.querySelector('.content-text-doc');
-            if (!docPanel) return [];
-
-            // 查找所有高亮元素
-            const highlights = docPanel.querySelectorAll('.requirement-highlight');
-            const intersectingElements = [];
-            
-            for (const highlight of highlights) {
-                const highlightStart = parseInt(highlight.getAttribute('data-range-start'));
-                const highlightEnd = parseInt(highlight.getAttribute('data-range-end'));
-                
-                // 检查范围是否有交集：两个范围有交集的条件是 max(start1, start2) < min(end1, end2)
-                if (hasStrictRangeOverlap(highlightStart, highlightEnd, start, end)) {
-                    intersectingElements.push(highlight);
-                }
-            }
-            
-            return intersectingElements;
-        };
-
-        // 根据codeRange查找代码中所有有交集的高亮元素
-        const findIntersectingCodeHighlightElements = (start, end) => {
-            const codePanel = document.querySelector('.content-text-code');
-            if (!codePanel) return [];
-
-            // 查找所有代码高亮元素
-            const highlights = codePanel.querySelectorAll('.code-highlight');
-            const intersectingElements = [];
-            
-            for (const highlight of highlights) {
-                const highlightStart = parseInt(highlight.getAttribute('data-range-start'));
-                const highlightEnd = parseInt(highlight.getAttribute('data-range-end'));
-                
-                // 检查范围是否有交集：两个范围有交集的条件是 max(start1, start2) < min(end1, end2)
-                if (Math.max(highlightStart, start) < Math.min(highlightEnd, end)) {
-                    intersectingElements.push(highlight);
-                }
-            }
-            
-            return intersectingElements;
-        };
-
-        // 同时查找所有parse-start和parse-end属性的元素
-        const findIntersectingParseElements = (start, end) => {
-            const docPanel = document.querySelector('.content-text-doc');
-            if (!docPanel) return [];
-
-            // 查找所有带有parse-start和parse-end属性的元素
-            const parseElements = docPanel.querySelectorAll('[parse-start][parse-end]');
-            const intersectingElements = [];
-            
-            for (const element of parseElements) {
-                const parseStart = parseInt(element.getAttribute('parse-start'));
-                const parseEnd = parseInt(element.getAttribute('parse-end'));
-                
-                // 检查范围是否有交集
-                if (hasStrictRangeOverlap(parseStart, parseEnd, start, end)) {
-                    intersectingElements.push(element);
-                }
-            }
-            
-            return intersectingElements;
-        };
-
-        // 滚动到第一个元素并高亮所有相关元素
-        const scrollToFirstAndHighlightAll = (elements) => {
-            if (!elements || elements.length === 0) return;
-            
-            // 只处理高亮块元素，忽略其他内部元素
-            const highlightBlocks = elements.filter(el => el.classList.contains('highlight-block'));
-            
-            // 滚动到第一个元素位置（只进行垂直滚动）
-            elements[0].scrollIntoView({
-                behavior: 'smooth',
-                block: 'center',
-                inline: 'start'
-            });
-            
-            // 只为高亮块添加临时高亮效果（直接改变背景色）
-            const originalHighlightStyles = [];
-            highlightBlocks.forEach((element, index) => {
-                // 保存原始样式
-                originalHighlightStyles[index] = {
-                    backgroundColor: element.style.backgroundColor,
-                    transition: element.style.transition
-                };
-                
-                // 添加淡雅的黄色高亮
-                element.style.backgroundColor = 'rgba(255, 255, 183, 0.8)'; // 淡雅的黄色
-                element.style.transition = 'background-color 0.3s ease';
-            });
-            
-            // 5秒后恢复原来的背景色
-            setTimeout(() => {
-                highlightBlocks.forEach((element, index) => {
-                    if (originalHighlightStyles[index]) {
-                        element.style.backgroundColor = originalHighlightStyles[index].backgroundColor;
-                        // 再过一段时间移除transition，避免影响其他样式变化
-                        setTimeout(() => {
-                            element.style.transition = originalHighlightStyles[index].transition;
-                        }, 300);
-                    }
-                });
-            }, 4000);
-        };
-
-        // 滚动到第一个代码元素并高亮所有相关元素
-        const scrollToFirstAndHighlightAllCode = (elements) => {
-            if (!elements || elements.length === 0) return;
-            
-            // 只处理高亮块元素，忽略其他内部元素
-            const highlightBlocks = elements.filter(el => el.classList.contains('highlight-block'));
-            
-            // 滚动到第一个元素位置（只进行垂直滚动）
-            elements[0].scrollIntoView({
-                behavior: 'smooth',
-                block: 'center',
-                inline: 'start'
-            });
-            
-            // 只为高亮块添加临时高亮效果（直接改变背景色）
-            const originalHighlightStyles = [];
-            highlightBlocks.forEach((element, index) => {
-                // 保存原始样式
-                originalHighlightStyles[index] = {
-                    backgroundColor: element.style.backgroundColor,
-                    transition: element.style.transition
-                };
-                
-                // 添加淡雅的黄色高亮
-                element.style.backgroundColor = 'rgba(255, 255, 183, 0.8)'; // 淡雅的黄色
-                element.style.transition = 'background-color 0.3s ease';
-            });
-            
-            // 5秒后恢复原来的背景色
-            setTimeout(() => {
-                highlightBlocks.forEach((element, index) => {
-                    if (originalHighlightStyles[index]) {
-                        element.style.backgroundColor = originalHighlightStyles[index].backgroundColor;
-                        // 再过一段时间移除transition，避免影响其他样式变化
-                        setTimeout(() => {
-                            element.style.transition = originalHighlightStyles[index].transition;
-                        }, 300);
-                    }
-                });
-            }, 4000);
-        };
-
         // 处理对齐结果中代码片段的点击事件（反向映射）
         const handleAlignmentCodeRangeClick = async (codeRange) => {
-            const highlightElements = await ensureCodeFileForRange(codeRange);
-            scrollToFirstAndHighlightAllCode(highlightElements);
+            await applyCodeYellowRange(codeRange);
         };
 
         // 处理对齐结果中需求片段的点击事件（反向映射）
         const handleAlignmentDocRangeClick = async (docRange) => {
-            const elements = await ensureDocFileAndPageForRange(docRange);
-            scrollToFirstAndHighlightAll(elements);
+            await applyDocYellowRange(docRange);
         };
 
         // 滚动到第一个筛选结果的代码区域
@@ -6620,8 +6245,7 @@ const app = createApp({
             
             const firstCodeRange = firstAlignment.codeRanges[0];
             
-            const highlightElements = await ensureCodeFileForRange(firstCodeRange);
-            scrollToFirstAndHighlightAllCode(highlightElements);
+            await applyCodeYellowRange(firstCodeRange);
         };
 
         // 滚动到第一个筛选结果的文档区域
@@ -6633,8 +6257,7 @@ const app = createApp({
             
             const firstDocRange = firstAlignment.docRanges[0];
             
-            const elements = await ensureDocFileAndPageForRange(firstDocRange);
-            scrollToFirstAndHighlightAll(elements);
+            await applyDocYellowRange(firstDocRange);
         };
 
         const getCallGraphWrapperId = (index = 0) => (
@@ -6930,24 +6553,29 @@ const app = createApp({
         const handleCodeSelection = async (event) => {
             const selection = window.getSelection();
             //console.log("Code selection:", selection ? selection.toString() : 'null');
-            if (!selection || selection.toString().trim() === '') return;
+            if (!selection || !selection.rangeCount || selection.isCollapsed) return;
 
             const range = selection.getRangeAt(0);
             const editorDiv = document.querySelector('.content-text-code');
 
             if (editorDiv && editorDiv.contains(range.commonAncestorContainer)) {
-                const [start, end] = getSourceDocumentRange(editorDiv, range);
+                let start, end;
+                try { [start, end] = getSourceDocumentRange(editorDiv, range); }
+                catch (error) { ElMessage.warning(error.message); return; }
                 if (end - start > 0) {
+                    const file=selectedCodeFile.value,metadata=selectionSourceMetadata('code');
                     const codeContent = await ensureCurrentRawFileContent('code');
+                    if(file!==selectedCodeFile.value || metadata._sourceContext.contentRevision!==sourceContexts.get('code:'+file)?.contentRevision)return;
                     const { startLine, endLine } = convertOffsetToLineNumbers(codeContent, start, end);
                     const selectionPayload = {
                         type: 'code',
+                        ...metadata,
                         documentId: selectedCodeFile.value,
                         start,
                         end,
                         startLine,
                         endLine,
-                        content: codeContent.slice(start, end)
+                        content: sliceFileSource(codeContent, start, end, 'code')
                     };
                     //await ensureProjectAlignmentsLoaded();
                     resetManualAlignFromBlock();
@@ -8371,23 +7999,6 @@ const app = createApp({
                     const index = alignmentResults.value.findIndex(a => a.id === alignmentToDelete.id);
                     if (index > -1) {
                         // 移除对应的高亮
-                        const highlightsToRemove = document.querySelectorAll(`.requirement-highlight[data-alignment-id="${alignmentToDelete.id}"]`);
-                        highlightsToRemove.forEach(el => {
-                            const parent = el.parentNode;
-                            parent.insertBefore(document.createTextNode(el.textContent), el);
-                            parent.removeChild(el);
-                            parent.normalize();
-                        });
-                        
-                        // 移除代码高亮
-                        const codeHighlightsToRemove = document.querySelectorAll(`.code-highlight[data-alignment-id="${alignmentToDelete.id}"]`);
-                        codeHighlightsToRemove.forEach(el => {
-                            const parent = el.parentNode;
-                            parent.insertBefore(document.createTextNode(el.textContent), el);
-                            parent.removeChild(el);
-                            parent.normalize();
-                        });
-                        
                         alignmentResults.value.splice(index, 1);
                         // 更新所有对齐数据以保持统计信息同步
                         // await fetchAllAlignments(); // 移除 fetchAllAlignments 调用，使用 fetchAlignments 代替
@@ -8438,6 +8049,17 @@ const app = createApp({
         })
 
         onBeforeUnmount(() => {
+            splitResizeObserver?.disconnect();
+            sidebarAlignmentEpoch++;sidebarBlocksEpoch++;
+            for(const [selector,contextHandler] of [['.content-text-doc',handleHighlightBlockRightClick],['.content-text-code',handleCodeHighlightBlockRightClick]]) {
+                const pane=document.querySelector(selector);
+                pane?.removeEventListener('click',handleHighlightBlockClick);
+                pane?.removeEventListener('contextmenu',contextHandler);
+                pane?.removeEventListener('keydown',handleSourceKeydown);
+            }
+            resetDocSearch();resetCodeSearch();searchHighlightStyle?.remove();clearTimeout(alignmentSearchTimer);
+            disposeHighlights();
+            for(const type of ['doc','code']){sourceLoadEpoch[type]++;sourceLoadAbort[type]?.abort();}
          // 页面关闭时清理轮询
          if (pollingTimer.value){
              clearInterval(pollingTimer.value)
@@ -9612,43 +9234,13 @@ const app = createApp({
          * Split Panel 宽度变化监听器
          ***********************/
         // 设置split-panel宽度变化监听器
+        let splitResizeObserver=null;
         const setupSplitPanelResizeListener = () => {
-            // 使用ResizeObserver监听面板尺寸变化
-            const resizeObserver = new ResizeObserver((entries) => {
-                // 延迟执行，避免频繁触发
-                setTimeout(() => {
-                    recalculateHighlightPositions();
-                }, 100);
-            });
-
-            // 监听需求文档面板
-            const docPanel = document.querySelector('.req-panel');
-            if (docPanel) {
-                resizeObserver.observe(docPanel);
+            splitResizeObserver?.disconnect();
+            splitResizeObserver=new ResizeObserver(()=>{controllerFor('doc')?.schedule();controllerFor('code')?.schedule();});
+            for(const selector of ['.req-panel','.code-panel','.el-splitter']) {
+                const element=document.querySelector(selector);if(element)splitResizeObserver.observe(element);
             }
-
-            // 监听代码面板
-            const codePanel = document.querySelector('.code-panel');
-            if (codePanel) {
-                resizeObserver.observe(codePanel);
-            }
-
-            // 监听整个splitter容器
-            const splitterContainer = document.querySelector('.el-splitter');
-            if (splitterContainer) {
-                resizeObserver.observe(splitterContainer);
-            }
-        };
-
-        // 重新计算所有高亮块的位置
-        const recalculateHighlightPositions = () => {
-            // 重新计算需求文档的高亮位置
-            updateHighlightPositions('doc');
-            updateDecompositionPositions('doc');
-            
-            // 重新计算代码的高亮位置
-            updateHighlightPositions('code');
-            updateDecompositionPositions('code');
         };
 
         /***********************
@@ -9667,14 +9259,16 @@ const app = createApp({
             const docPanel = document.querySelector('.content-text-doc');
             
             if (docPanel) {
-                docPanel.addEventListener('dblclick', handleHighlightBlockClick);
+                docPanel.addEventListener('click', handleHighlightBlockClick);
+                docPanel.addEventListener('keydown',handleSourceKeydown);
                 docPanel.addEventListener('contextmenu', handleHighlightBlockRightClick);
             }
             
             // 添加点击高亮代码片段的事件监听器
             const codePanel = document.querySelector('.content-text-code');
             if (codePanel) {
-                codePanel.addEventListener('dblclick', handleHighlightBlockClick);
+                codePanel.addEventListener('click', handleHighlightBlockClick);
+                codePanel.addEventListener('keydown',handleSourceKeydown);
                 codePanel.addEventListener('contextmenu', handleCodeHighlightBlockRightClick);
             }
 
@@ -9753,14 +9347,6 @@ const app = createApp({
                 removeAllHighlights('doc');
                 removeAllHighlights('code');
                 
-                // Remove deprecated highlights if any remain (fallback)
-                const highlights = document.querySelectorAll('.requirement-highlight, .code-highlight');
-                highlights.forEach(el => {
-                    const parent = el.parentNode;
-                    parent.insertBefore(document.createTextNode(el.textContent), el);
-                    parent.removeChild(el);
-                    parent.normalize();
-                });
             } catch (e) {
                 console.warn('清理高亮时出错:', e);
             }
@@ -11766,8 +11352,7 @@ const app = createApp({
             });
             if (res.data.code !== 0) throw new Error(res.data.msg || '接口返回异常');
             reqDetailData.value = res.data.data;
-            // 渲染：复用项目现有的 renderMarkdownWithLatex（KaTeX 公式 + markdown-it，
-            // 同步返回 HTML，失败兜底返回原文）。
+            // 详情与工作台共享同一个 AST 渲染核心。
             reqDetailHtml.value = renderMarkdownWithLatex(res.data.data.content || '（暂无内容）');
           } catch (e) {
             ElementPlus.ElMessage.error('加载需求详情失败：' + e.message);
@@ -11818,7 +11403,7 @@ const app = createApp({
                 type: 'code',
                 documentId: file, // 与现有弹窗的 documentId 口径（文件路径）保持一致
                 start: 0,
-                end: content.length,
+                end: createOffsetIndex(content).length,
                 startLine: 1,
                 endLine: lineCount,
                 content,
@@ -11835,7 +11420,7 @@ const app = createApp({
                 end: offsets.end,
                 startLine,
                 endLine,
-                content: content.slice(offsets.start, offsets.end),
+                content: sliceFileSource(content, offsets.start, offsets.end, 'code'),
               };
             }
 
@@ -12216,6 +11801,8 @@ const app = createApp({
             getAlignmentDocPreviewCount,
             hasExistingManualAlignments,
             newBlockName,
+            renderingRangeWarnings,
+            focusPageInfo,stepFocusPage,
             manualDocSelectionContent,
             manualCodeSelectionContent,
             manualCodeSelectionCounterStart,

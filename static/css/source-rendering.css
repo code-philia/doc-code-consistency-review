@@ -1,0 +1,46 @@
+/* Source-protocol warnings sit outside rendered source and never become selections. */
+.source-range-warning {
+    padding: 6px 10px;
+    color: #8a5a00;
+    background: #fff7df;
+    font-size: 12px;
+}
+
+/* Unified source rendering: one final color, no interactive overlay rectangles. */
+.source-mapped-content { position:relative; min-height:1em; flex-shrink:0; }
+.source-highlight-layer { position:absolute; inset:0; pointer-events:none; z-index:0; overflow:visible; }
+.source-highlight-layer * { position:absolute; pointer-events:none !important; }
+.source-state-aligned { background-color:#deecfa; }
+.source-state-focus { background-color:#fff0b3; }
+.source-mapped-content > :not(.source-highlight-layer) { position:relative; }
+.source-atom { border-radius:3px; box-decoration-break:clone; -webkit-box-decoration-break:clone; }
+.source-math-display { width:fit-content; max-width:100%; margin:1em auto; overflow-x:auto; }
+.source-atom[data-source-status="loading"] { min-width:1em; min-height:1em; }
+.source-atom[data-source-status="error"] { outline:1px dashed #c07849; }
+.source-overlap-options { display:flex; flex-direction:column; gap:8px; max-height:45vh; overflow:auto; }
+.source-overlap-options button { text-align:left; padding:9px 12px; border:1px solid #d5dfeb; border-radius:5px; background:#f6f9fd; cursor:pointer; }
+.source-highlight-layer { z-index:2; mix-blend-mode:multiply; }
+
+.source-highlight-key,.source-focus-pages { display:flex; flex-wrap:wrap; align-items:center; gap:10px; padding:5px 10px; font-size:12px; color:#626e7e; flex-shrink:0; }
+.source-highlight-key { border-bottom:1px solid #edf0f4; }
+.source-highlight-key span { display:inline-flex; align-items:center; gap:4px; }
+.source-highlight-key i { display:inline-block; width:10px; height:10px; border-radius:2px; }
+.source-key-none { background:#eef0f3; }
+.source-key-aligned { background:#deecfa; }
+.source-key-focus { background:#fff0b3; }
+.source-highlight-key button,.source-focus-pages button { border:0; background:transparent; color:#467aae; cursor:pointer; padding:2px 5px; font-size:12px; }
+.source-highlight-key button { margin-left:auto; }
+.source-focus-pages { background:#fff9e9; }
+.source-focus-pages button:disabled { color:#a5adb7; cursor:default; }
+.source-atom:focus-visible { outline:2px solid #80a8d3; outline-offset:3px; }
+/* Atomic wrappers own their visible box; inline fragments otherwise expose ambiguous click quads. */
+.source-atom[data-source-atom="math"],.source-atom[data-source-atom="image"] { display:inline-block; vertical-align:baseline; }
+.source-atom.source-math-display { display:block; }
+
+/* Full-width continuous fills follow the pane; overlaps are resolved before painting. */
+.source-block-fill { border-radius:3px; }
+.source-state-uncovered { background-color:#eef0f3; }
+.source-highlight-layer { user-select:none; -webkit-user-select:none; }
+
+/* Each code row owns its full line box, including indentation and blank lines. */
+.source-mapped-content > .source-code-line { display:block; min-height:1.8em; }

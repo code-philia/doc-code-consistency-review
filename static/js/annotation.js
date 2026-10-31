@@ -1,10 +1,12 @@
 import {
-    regularizeFileContent, normalizePath, renderMarkdown, formatCodeWithLineNumbers, getSourceDocumentRange, scrollToRange,
-    highlightRange, removeAllHighlights
+    regularizeFileContent, normalizePath, renderMarkdown, renderMarkdownSync, formatCodeWithLineNumbers, getSourceDocumentRange, scrollToRange,
+    highlightRange, removeAllHighlights, removeAnnotationHighlights as removeRenderedAnnotation
 } from './utils.js';
+import { controllerFor,disposePane,disposeHighlights } from './rendering/highlight-controller.js';
+import { createOffsetIndex,adaptSourceRange,describeSource } from './rendering/source-contract.js';
 import { Annotation, DocumentRange, CodeRange, File } from './type.js';
 
-const { createApp, ref, onMounted, nextTick } = Vue;
+const { createApp, ref, onMounted, onBeforeUnmount, nextTick } = Vue;
 const { ElMessage, ElMessageBox } = ElementPlus;
 
 const app = createApp({
@@ -211,41 +213,22 @@ const app = createApp({
         const triggerCodeFolderUpload = () => codeFolderUpload.value.click();
 
         // 选择文件
-        const selectDocFile = (file) => {
-            selectedDocFile.value = file.name;
-            selectedDocRawContent.value = file.content;
-            selectedDocContent.value = file.renderedDocument || '';
-            removeAllHighlights('doc');
-
-            nextTick(() => {
-                annotations.value.forEach(annotation => {
-                    const hasDocRange = annotation.docRanges.some(
-                        range => range.documentId === file.name
-                    );
-                    if (hasDocRange) {
-                        highlightAnnotation(annotation);
-                    }
-                });
+        const selectSourceFile = (file,type,preserveNavigation=false) => {
+            if(!preserveNavigation)annotationNavigation[type]++;
+            const source=regularizeFileContent(file.content,type);
+            let html;
+            try{html=type==='doc'?renderMarkdownSync(source):formatCodeWithLineNumbers(source);}catch(error){renderError.value=error.message;return;}
+            // Rebuild imported snapshots from their source; never reuse old rendered HTML.
+            file.content=source;file.renderedDocument=html;disposePane(type);
+            if(type==='doc'){selectedDocFile.value=file.name;selectedDocRawContent.value=source;selectedDocContent.value=html;}
+            else{selectedCodeFile.value=file.name;selectedCodeRawContent.value=source;selectedCodeContent.value=html;}
+            nextTick(()=>{
+                if((type==='doc'?selectedDocFile.value:selectedCodeFile.value)!==file.name)return;
+                renderAllAnnotationHighlights();
             });
         };
-
-        const selectCodeFile = (file) => {
-            selectedCodeFile.value = file.name;
-            selectedCodeRawContent.value = file.content;
-            selectedCodeContent.value = file.renderedDocument || '';
-            removeAllHighlights('code');
-
-            nextTick(() => {
-                annotations.value.forEach(annotation => {
-                    const hasCodeRange = annotation.codeRanges.some(
-                        range => range.documentId === file.name
-                    );
-                    if (hasCodeRange) {
-                        highlightAnnotation(annotation);
-                    }
-                });
-            });
-        };
+        const selectDocFile=file=>selectSourceFile(file,'doc');
+        const selectCodeFile=file=>selectSourceFile(file,'code');
 
         // 删除文件
         const removeFile = (index, fileList, selectedFileName, selectedFileContent, fileType) => {
@@ -273,7 +256,7 @@ const app = createApp({
         // 处理文档选择
         const handleDocSelection = (event) => {
             const selection = window.getSelection();
-            if (!selection || selection.toString().trim() === '') {
+            if (!selection || !selection.rangeCount || selection.isCollapsed) {
                 currentSelection.value = null;
                 return;
             }
@@ -289,7 +272,7 @@ const app = createApp({
                         documentId: selectedDocFile.value,
                         start,
                         end,
-                        content: selectedDocRawContent.value.slice(start, end)
+                        content: createOffsetIndex(selectedDocRawContent.value).slice(start, end)
                     };
                     showAnnotationDialog.value = true;
                 }
@@ -299,7 +282,7 @@ const app = createApp({
         // 处理代码选择
         const handleCodeSelection = (event) => {
             const selection = window.getSelection();
-            if (!selection || selection.toString().trim() === '') {
+            if (!selection || !selection.rangeCount || selection.isCollapsed) {
                 currentSelection.value = null;
                 return;
             }
@@ -314,66 +297,42 @@ const app = createApp({
                         documentId: selectedCodeFile.value,
                         start,
                         end,
-                        content: selectedCodeRawContent.value.slice(start, end)
+                        content: createOffsetIndex(selectedCodeRawContent.value).slice(start, end)
                     };
                     showAnnotationDialog.value = true;
                 }
             }
         };
 
-        const activeHighlights = ref(new Map()); // 存储标注ID与其对应的高亮元素
-
-        // 高亮标注范围
-        const highlightAnnotation = (annotation) => {
-            removeAnnotationHighlights(annotation.id);
-
-            const highlights = [];
-
-            // 高亮文档范围
-            annotation.docRanges.forEach(range => {
-                if (range.documentId === selectedDocFile.value) {
-                    const rangeHighlights = highlightRange(
-                        range.start,
-                        range.end,
-                        'doc',
-                        annotation.id
-                    );
-                    highlights.push(...rangeHighlights);
-                }
-            });
-
-            // 高亮代码范围
-            annotation.codeRanges.forEach(range => {
-                if (range.documentId === selectedCodeFile.value) {
-                    const rangeHighlights = highlightRange(
-                        range.start,
-                        range.end,
-                        'code',
-                        annotation.id
-                    );
-                    highlights.push(...rangeHighlights);
-                }
-            });
-
-            activeHighlights.value.set(annotation.id, highlights);
+        const adaptedRange = (range,type) => {
+            const file=type==='doc'?selectedDocFile.value:selectedCodeFile.value;
+            const source=type==='doc'?selectedDocRawContent.value:selectedCodeRawContent.value;
+            return adaptSourceRange(range,source,describeSource(source,{file,type}),{kind:type});
         };
-
-        // 移除标注高亮
-        const removeAnnotationHighlights = (annotationId) => {
-            if (activeHighlights.value.has(annotationId)) {
-                // 从DOM中移除高亮元素
-                const highlights = activeHighlights.value.get(annotationId);
-                highlights.forEach(highlight => {
-                    if (highlight.parentNode) {
-                        const parent = highlight.parentNode;
-                        while (highlight.firstChild) {
-                            parent.insertBefore(highlight.firstChild, highlight);
-                        }
-                        parent.removeChild(highlight);
-                    }
-                });
-
-                activeHighlights.value.delete(annotationId);
+        const removeAnnotationHighlights = id => {
+            for(const type of ['doc','code'])removeRenderedAnnotation(id,type);
+        };
+        const renderAllAnnotationHighlights = () => {
+            for(const type of ['doc','code']) {
+                const file=type==='doc'?selectedDocFile.value:selectedCodeFile.value;
+                const records=[];
+                for(const annotation of annotations.value)for(const range of annotation[type+'Ranges']) {
+                    if(range.documentId!==file)continue;
+                    const checked=adaptedRange(range,type);
+                    if(checked.status==='verified')records.push({...checked.value,id:annotation.id,kind:'alignment',alignmentId:annotation.id});
+                }
+                controllerFor(type)?.setRecords(records);
+            }
+        };
+        const highlightAnnotation = annotation => {
+            removeAnnotationHighlights(annotation.id);
+            for(const type of ['doc','code']) {
+                const file=type==='doc'?selectedDocFile.value:selectedCodeFile.value;
+                for(const range of annotation[type+'Ranges']) {
+                    if(range.documentId!==file)continue;
+                    const checked=adaptedRange(range,type);
+                    if(checked.status==='verified')highlightRange(checked.value.start,checked.value.end,type,annotation.id);
+                }
             }
         };
 
@@ -546,14 +505,10 @@ const app = createApp({
         const filterAnnotationsByRange = (start, end, type) => {
             const overlappingAnnotations = annotations.value.filter(annotation => {
                 // 检查文档范围
-                const hasDocOverlap = annotation.docRanges.some(range =>
-                    range.end > start && range.start < end
-                );
+                const hasDocOverlap = type==='doc' && annotation.docRanges.some(range=>range.documentId===selectedDocFile.value && (()=>{const checked=adaptedRange(range,'doc');return checked.status==='verified' && checked.value.end>start && checked.value.start<end;})());
 
                 // 检查代码范围
-                const hasCodeOverlap = annotation.codeRanges.some(range =>
-                    range.end > start && range.start < end
-                );
+                const hasCodeOverlap = type==='code' && annotation.codeRanges.some(range=>range.documentId===selectedCodeFile.value && (()=>{const checked=adaptedRange(range,'code');return checked.status==='verified' && checked.value.end>start && checked.value.start<end;})());
 
                 return hasDocOverlap || hasCodeOverlap;
             });
@@ -564,6 +519,8 @@ const app = createApp({
             // 如果没有找到匹配的标注，显示提示
             if (overlappingAnnotations.length === 0) {
                 ElMessage.info('未找到包含此范围的标注');
+            } else if(overlappingAnnotations.length>1){
+                ElMessage.info(`此处有 ${overlappingAnnotations.length} 个标注，请在列表中选择`);
             } else {
                 // 自动滚动到第一个关联区域
                 if (type === 'doc') {
@@ -613,76 +570,37 @@ const app = createApp({
         };
 
         // 处理双击事件
-        const handleLeftClick = (event, type) => {
-            let target = event.target;
-            while (target && !target.classList.contains('annotation-highlight')) {
-                target = target.parentElement;
-            }
-
-            if (!target) return;
-
-            // 获取高亮块的标注ID
-            const annotationId = target.getAttribute('data-annotation-id');
-            if (!annotationId) return;
-
-            // 查找对应的标注
-            const annotation = annotations.value.find(a => a.id === annotationId);
-            if (!annotation) return;
-
-            // 查找高亮块对应的范围
-            let rangeStart = null;
-            let rangeEnd = null;
-
-            // 尝试从高亮块的自定义属性获取范围
-            if (target.hasAttribute('data-range-start') && target.hasAttribute('data-range-end')) {
-                rangeStart = parseInt(target.getAttribute('data-range-start'));
-                rangeEnd = parseInt(target.getAttribute('data-range-end'));
-            } else {
-                // 如果没有自定义属性，尝试从父元素获取
-                const parentWithAttrs = target.closest('[parse-start][parse-end]');
-                if (parentWithAttrs) {
-                    rangeStart = parseInt(parentWithAttrs.getAttribute('parse-start'));
-                    rangeEnd = parseInt(parentWithAttrs.getAttribute('parse-end'));
-                }
-            }
-
-            if (rangeStart !== null && rangeEnd !== null) {
-                filterAnnotationsByRange(rangeStart, rangeEnd, type);
-            }
+        const activateAtom = (event,type) => {
+            const atom=event.target.closest('[data-source-atom]');if(!atom || atom.dataset.sourceAtom==='break')return false;
+            event.preventDefault();const range=document.createRange();range.selectNode(atom);
+            const selection=window.getSelection();selection.removeAllRanges();selection.addRange(range);
+            (type==='doc'?handleDocSelection:handleCodeSelection)(event);return true;
+        };
+        const handleLeftClick = (event,type) => {
+            if(event.target.closest('a,button,input,textarea'))return;
+            if(event.altKey && activateAtom(event,type))return;
+            const selection=window.getSelection();if(selection?.rangeCount && !selection.isCollapsed)return;
+            const records=controllerFor(type)?.hit(event.clientX,event.clientY) || [];
+            if(!records.length){activateAtom(event,type);return;}
+            const first=records[0];
+            scrollToRange(first.start,first.end,type);filterAnnotationsByRange(first.start,first.end,type);
         };
 
         /***********************
          * 滚动定位方法
          ***********************/
         // 跳转到标注范围
-        const gotoRange = (range, type) => {
-            if (type === 'doc') {
-                // 切换到对应的文档
-                const docFile = docFiles.value.find(f => f.name === range.documentId);
-                if (docFile) {
-                    if (selectedDocFile.value !== docFile.name) {
-                        selectDocFile(docFile);
-                    }
-
-                    // 滚动到指定位置
-                    nextTick(() => {
-                        scrollToRange(range.start, range.end, 'doc');
-                    });
-                }
-            } else if (type === 'code') {
-                // 切换到对应的代码文件
-                const codeFile = codeFiles.value.find(f => f.name === range.documentId);
-                if (codeFile) {
-                    if (selectedCodeFile.value !== codeFile.name) {
-                        selectCodeFile(codeFile);
-                    }
-
-                    // 滚动到指定位置
-                    nextTick(() => {
-                        scrollToRange(range.start, range.end, 'code');
-                    });
-                }
-            }
+        const annotationNavigation={doc:0,code:0};
+        const gotoRange = async (range,type) => {
+            const epoch=++annotationNavigation[type];
+            const file=(type==='doc'?docFiles.value:codeFiles.value).find(file=>file.name===range.documentId);
+            if(!file){ElMessage.warning('原文文件不可用');return;}
+            if((type==='doc'?selectedDocFile.value:selectedCodeFile.value)!==file.name)selectSourceFile(file,type,true);
+            await nextTick();
+            if(epoch!==annotationNavigation[type] || (type==='doc'?selectedDocFile.value:selectedCodeFile.value)!==file.name)return;
+            const checked=adaptedRange(range,type);
+            if(checked.status!=='verified'){ElMessage.warning('此范围需要重新定位');return;}
+            scrollToRange(checked.value.start,checked.value.end,type);
         };
 
         /****************************
@@ -713,6 +631,7 @@ const app = createApp({
         };
 
         const resetTask = () => {
+            disposeHighlights();annotationNavigation.doc++;annotationNavigation.code++;
             annotations.value = [];
             docFiles.value = [];
             codeFiles.value = [];
@@ -882,20 +801,19 @@ const app = createApp({
             ElMessage.success('标注导出成功');
         };
 
-        // 初始化事件监听
-        onMounted(() => {
-            const docPanel = document.querySelector('.content-text-doc');
-            if (docPanel) {
-                docPanel.addEventListener('mouseup', handleDocSelection);
-                docPanel.addEventListener('click', (e) => handleLeftClick(e, 'doc'));
-            }
-
-            const codePanel = document.querySelector('.content-text-code');
-            if (codePanel) {
-                codePanel.addEventListener('mouseup', handleCodeSelection);
-                codePanel.addEventListener('click', (e) => handleLeftClick(e, 'code'));
+        const paneListeners=[];
+        onMounted(()=>{
+            for(const type of ['doc','code']) {
+                const pane=document.querySelector('.content-text-'+type);if(!pane)continue;
+                const listeners={
+                    mouseup:type==='doc'?handleDocSelection:handleCodeSelection,
+                    click:event=>handleLeftClick(event,type),
+                    keydown:event=>{if((event.key==='Enter' || event.key===' ') && event.target.matches('[data-source-atom]'))activateAtom(event,type);},
+                };
+                for(const [name,listener] of Object.entries(listeners)){pane.addEventListener(name,listener);paneListeners.push([pane,name,listener]);}
             }
         });
+        onBeforeUnmount(()=>{disposeHighlights();for(const [pane,name,listener] of paneListeners)pane.removeEventListener(name,listener);});
 
         return {
             showSettingsDialog, settingsForm, saveSettings,
