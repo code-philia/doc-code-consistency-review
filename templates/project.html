@@ -57,6 +57,20 @@
                         <el-radio-button label="default">默认解析</el-radio-button>
                         <el-radio-button label="enhanced">公式加强解析</el-radio-button>
                     </el-radio-group>
+                    <div v-if="selectionModeTmp === 'manual-alignment'" style="margin-top: 18px;">
+                        <el-checkbox v-model="manualImportExpandCallGraph">
+                            根据入口函数包含调用关系代码
+                        </el-checkbox>
+                        <div v-if="manualImportExpandCallGraph"
+                             style="display: flex; align-items: center; gap: 10px; margin-top: 12px;">
+                            <span style="font-size: 14px; color: #606266;">调用层数</span>
+                            <el-input-number v-model="manualImportCallGraphDepth"
+                                             :min="1" :max="5" size="small" />
+                            <span style="font-size: 12px; color: #909399;">
+                                从上传文件标记的入口函数向调用图展开
+                            </span>
+                        </div>
+                    </div>
                     <template #footer>
                         <el-button @click="dialogParseDocMethodVisible = false">取消</el-button>
                         <el-button type="primary" @click="handleConfirmParseDocMethod">确定</el-button>
@@ -1576,7 +1590,7 @@
                     <div class="manual-align-workbench">
                         <div class="manual-align-operation-panel">
                             <el-tabs v-model="manualActionTab" class="manual-align-operation-tabs">
-                                <el-tab-pane v-if="hasExistingManualAlignments" label="添加到已有对齐关系" name="existing"></el-tab-pane>
+                                <el-tab-pane label="添加到已有对齐关系" name="existing"></el-tab-pane>
                                 <el-tab-pane label="新建对齐关系" name="createAlignment"></el-tab-pane>
                                 <el-tab-pane label="新建需求块" name="createBlock"></el-tab-pane>
                             </el-tabs>
@@ -1593,6 +1607,10 @@
                                             :placeholder="existingAlignTab === 'code2req' ? '请选择代码→需求对齐关系' : '请选择需求→代码对齐关系'"
                                             class="manual-align-select"
                                             filterable
+                                            remote
+                                            :remote-method="searchManualAlignmentOptions"
+                                            :loading="manualAlignmentOptionLoading"
+                                            @visible-change="handleManualAlignmentSelectVisible"
                                             clearable
                                         >
                                             <el-option
@@ -1601,42 +1619,18 @@
                                                 :label="alignment.name"
                                                 :value="alignment.id"
                                             >
-                                                <el-popover
-                                                    placement="right-start"
-                                                    trigger="hover"
-                                                    popper-class="alignment-option-preview-popper"
-                                                    :width="460"
-                                                    :show-after="220"
-                                                    :hide-after="0"
-                                                >
-                                                    <template #reference>
-                                                        <div class="alignment-option-row">
-                                                            <span class="alignment-option-row__name">${ alignment.name }</span>
-                                                            <span class="alignment-option-row__meta">${ getAlignmentDocPreviewCount(alignment) } 段需求</span>
-                                                        </div>
-                                                    </template>
-                                                    <div class="alignment-option-preview-card">
-                                                        <div class="alignment-option-preview-card__header">
-                                                            <div class="alignment-option-preview-card__title">${ alignment.name }</div>
-                                                            <div class="alignment-option-preview-card__meta">${ alignment.align_type === 'code2req' ? '代码→需求' : '需求→代码' }</div>
-                                                        </div>
-                                                        <div v-if="getAlignmentDocPreviewRanges(alignment).length" class="alignment-option-preview-card__body">
-                                                            <div
-                                                                v-for="range in getAlignmentDocPreviewRanges(alignment)"
-                                                                :key="`${range.documentId || range.filename}-${range.start}-${range.end}`"
-                                                                class="alignment-option-preview-range"
-                                                            >
-                                                                <div class="alignment-option-preview-range__meta">
-                                                                    ${ range.filename || range.documentId || '需求文档' } · ${ range.start }-${ range.end }
-                                                                </div>
-                                                                <div class="doc-content-rendered alignment-option-preview-doc" v-html="renderMarkdownWithLatex(range.content)"></div>
-                                                            </div>
-                                                        </div>
-                                                        <div v-else class="alignment-option-preview-empty">该对齐关系暂无需求内容</div>
-                                                    </div>
-                                                </el-popover>
+                                                <div class="alignment-option-row">
+                                                    <span class="alignment-option-row__name">${ alignment.name }</span>
+                                                    <span class="alignment-option-row__meta">${ alignment.id }</span>
+                                                </div>
                                             </el-option>
                                         </el-select>
+                                        <div style="display:flex;align-items:center;gap:8px;font-size:12px;color:#909399;">
+                                            <span>已加载 ${ currentExistingAlignments.length } / ${ manualAlignmentOptionTotal }</span>
+                                            <el-button v-if="manualAlignmentHasMore" link type="primary"
+                                                       :loading="manualAlignmentOptionLoading"
+                                                       @click="loadMoreManualAlignmentOptions">加载下一批</el-button>
+                                        </div>
                                     </div>
                                     <el-button type="primary" @click="submitManualAction" :disabled="!selectedExistingAlignmentId">添加</el-button>
                                 </template>
@@ -1897,54 +1891,148 @@
             :close-on-click-modal="false" :close-on-press-escape="false" :show-close="true">
             <div class="manual-import-report__summary">
                 <div class="manual-import-report__count">
-                    <span>成功导入 <strong>${ manualImportReport.summary.generated_alignments || 0 }</strong> 条</span>
+                    <span>待确认导入 <strong>${ manualImportReport.summary.generated_alignments || 0 }</strong> 条</span>
                     <span class="manual-import-report__failed-count">未导入 <strong>${ manualImportReport.failures.length }</strong> 条</span>
+                    <span v-if="manualImportReport.details.length">
+                        确认时：${ manualImportResultExpandCallGraph ? ((manualImportResultCallGraphDepth || 1) + ' 层调用图') : '仅入口函数' }
+                    </span>
                 </div>
-                <p v-if="manualImportReport.summary.generated_alignments > 0">成功导入的关系已保存，以下条目未导入。</p>
+                <p v-if="manualImportReport.summary.generated_alignments > 0">当前仅完成解析，尚未写入对齐关系；确认导入时统一应用下方调用图设置。</p>
                 <p v-else>本次未建立新的对齐关系，请查看以下原因并修正后重试。</p>
             </div>
-            <div v-if="manualImportCurrentFailure" class="manual-import-report__detail" :key="manualImportFailurePage">
-                <div class="manual-import-report__item-heading">
-                    <span>原始第 ${ manualImportCurrentFailure.index || '—' } 条</span>
-                    <span>${ manualImportFailurePage } / ${ manualImportReport.failures.length }</span>
-                </div>
-                <h3 class="manual-import-report__item-title">${ manualImportCurrentFailure.title }</h3>
-                <dl class="manual-import-report__fields">
-                    <dt>入口函数</dt>
-                    <dd class="manual-import-report__functions">${ (manualImportCurrentFailure.requested_functions || []).join('、') || '未识别到入口函数' }</dd>
-                    <dt>失败阶段</dt>
-                    <dd>${ manualImportStageLabels[manualImportCurrentFailure.stage] || manualImportCurrentFailure.stage }</dd>
-                    <dt v-if="manualImportCurrentFailure.source_filename">需求文件</dt>
-                    <dd v-if="manualImportCurrentFailure.source_filename">${ manualImportCurrentFailure.source_filename }</dd>
-                </dl>
-                <div class="manual-import-report__reason" role="status">
-                    <strong>未导入原因</strong>
-                    <p>${ manualImportCurrentFailure.message || manualImportReport.message }</p>
-                </div>
-                <div v-if="manualImportCurrentFailure.content" class="manual-import-report__excerpt">
-                    <h4>标记内的需求内容</h4>
-                    <el-input type="textarea" :rows="6" readonly resize="none"
-                        aria-label="未导入的需求内容" :model-value="manualImportCurrentFailure.content"></el-input>
-                </div>
-                <div v-if="manualImportCurrentFailure.candidates?.length" class="manual-import-report__candidates">
-                    <h4>原文候选位置</h4>
-                    <p>请补充上下文以唯一定位。</p>
-                    <ul><li v-for="(candidate, index) in manualImportCurrentFailure.candidates" :key="index">
-                        ${ candidate.filename }：字符 ${ candidate.start }–${ candidate.end }
-                    </li></ul>
-                </div>
-                <p v-if="manualImportCurrentFailure.unreadable_documents?.length" class="manual-import-report__unreadable">
-                    未能读取的需求文件：${ manualImportCurrentFailure.unreadable_documents.join('、') }
-                </p>
-            </div>
-            <p v-else class="manual-import-report__notice">${ manualImportReport.message }</p>
+            <el-tabs v-model="manualImportActiveTab" class="manual-import-report__tabs">
+                <el-tab-pane :label="'待确认导入 (' + manualImportReport.details.length + ')'" name="success"
+                    :disabled="!manualImportReport.details.length">
+                    <div v-if="manualImportCurrentDetail" class="manual-import-report__detail"
+                        :key="manualImportCurrentDetail.alignment_id" v-loading="manualImportRecomputeLoading">
+                        <div class="manual-import-report__item-heading">
+                            <span>原始第 ${ manualImportCurrentDetail.index || '—' } 条</span>
+                            <span>${ manualImportDetailPage } / ${ manualImportReport.details.length }</span>
+                        </div>
+                        <h3 class="manual-import-report__item-title">${ manualImportCurrentDetail.title }</h3>
+                        <dl class="manual-import-report__fields">
+                            <dt>入口函数</dt>
+                            <dd class="manual-import-report__functions">${ (manualImportCurrentDetail.matched_functions ? Object.keys(manualImportCurrentDetail.matched_functions) : []).join('、') || '未识别到入口函数' }</dd>
+                            <dt>待建关系</dt>
+                            <dd>${ manualImportCurrentDetail.alignment_id }</dd>
+                            <dt>代码范围</dt>
+                            <dd>${ manualImportCurrentDetail.code_block_count || 0 } 个，当前预览扩展 ${ manualImportCurrentDetail.expanded_code_blocks || 0 } 个</dd>
+                        </dl>
+                        <div class="manual-import-report__recompute">
+                            <div class="manual-import-report__recompute-title">全部待导入关系的调用图设置</div>
+                            <div class="manual-import-report__controls">
+                                <div class="manual-import-report__control">
+                                    <span>开启调用图</span>
+                                    <el-switch v-model="manualImportResultExpandCallGraph"></el-switch>
+                                </div>
+                                <div class="manual-import-report__control">
+                                    <span>调用层数</span>
+                                    <el-input-number v-model="manualImportResultCallGraphDepth" :min="1" :max="5"
+                                        size="small" :disabled="!manualImportResultExpandCallGraph"></el-input-number>
+                                </div>
+                                <el-button type="primary" :loading="manualImportRecomputeLoading"
+                                    @click="recomputeManualImportCallGraph">
+                                    ${ manualImportResultExpandCallGraph ? '预览当前条目调用图' : '预览仅入口函数' }
+                                </el-button>
+                            </div>
+                            <p class="manual-import-report__control-hint">从上传文件匹配到的入口函数开始，单向展开其下游调用；开关与层数应用到全部待导入关系，当前分页按需预览。</p>
+                        </div>
+                        <el-alert v-if="manualImportGraphError" :title="manualImportGraphError" type="warning"
+                            :closable="false" show-icon class="manual-import-report__graph-alert"></el-alert>
+                        <el-alert v-for="(warning, index) in manualImportGraphWarnings" :key="'warning-' + index"
+                            :title="warning.message || String(warning)" type="warning" :closable="false"
+                            class="manual-import-report__graph-alert"></el-alert>
+                        <div class="manual-import-report__preview-panel">
+                            <div class="manual-import-report__preview-header">
+                                <strong>调用图预览</strong>
+                                <span v-if="manualImportCurrentDetail.preview_expand_call_graph">
+                                    当前预览 ${ manualImportCurrentDetail.preview_call_graph_depth || 1 } 层
+                                </span>
+                            </div>
+                            <div v-if="!manualImportResultExpandCallGraph" class="manual-import-report__graph-empty">
+                                调用图已关闭。确认导入后，全部待导入关系将只保留上传文件中的入口函数。
+                            </div>
+                            <div v-else-if="manualImportGraphNeedsRefresh" class="manual-import-report__graph-empty">
+                                调用层数已修改，请点击“预览当前条目调用图”查看新的调用图。
+                            </div>
+                            <div v-else-if="!manualImportGraphPreviews.length && !manualImportGraphError"
+                                class="manual-import-report__graph-empty">
+                                选择调用层数后，点击“预览当前条目调用图”开始计算和展示。
+                            </div>
+                        </div>
+                        <div v-if="manualImportResultExpandCallGraph && !manualImportGraphNeedsRefresh && manualImportGraphPreviews.length"
+                            class="manual-import-report__graphs">
+                            <div v-for="(preview, index) in manualImportGraphPreviews"
+                                :key="(preview.root_function && preview.root_function.id) || index"
+                                class="manual-import-report__graph-card">
+                                <div class="manual-import-report__graph-title">${ preview.title || ('入口函数 ' + (index + 1)) }</div>
+                                <div :id="'manual-import-call-graph-viewport-' + index"
+                                    class="manual-import-report__graph-canvas"
+                                    title="滚轮缩放，按住左键拖动，双击恢复全览">
+                                    <div :id="'manual-import-call-graph-' + index"
+                                        class="manual-import-report__graph-wrapper"></div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                    <p v-else class="manual-import-report__notice">本次没有成功导入的条目。</p>
+                </el-tab-pane>
+                <el-tab-pane :label="'未导入 (' + manualImportReport.failures.length + ')'" name="failure"
+                    :disabled="!manualImportReport.failures.length">
+                    <div v-if="manualImportCurrentFailure" class="manual-import-report__detail" :key="manualImportFailurePage">
+                        <div class="manual-import-report__item-heading">
+                            <span>原始第 ${ manualImportCurrentFailure.index || '—' } 条</span>
+                            <span>${ manualImportFailurePage } / ${ manualImportReport.failures.length }</span>
+                        </div>
+                        <h3 class="manual-import-report__item-title">${ manualImportCurrentFailure.title }</h3>
+                        <dl class="manual-import-report__fields">
+                            <dt>入口函数</dt>
+                            <dd class="manual-import-report__functions">${ (manualImportCurrentFailure.requested_functions || []).join('、') || '未识别到入口函数' }</dd>
+                            <dt>失败阶段</dt>
+                            <dd>${ manualImportStageLabels[manualImportCurrentFailure.stage] || manualImportCurrentFailure.stage }</dd>
+                            <dt v-if="manualImportCurrentFailure.source_filename">需求文件</dt>
+                            <dd v-if="manualImportCurrentFailure.source_filename">${ manualImportCurrentFailure.source_filename }</dd>
+                        </dl>
+                        <div class="manual-import-report__reason" role="status">
+                            <strong>未导入原因</strong>
+                            <p>${ manualImportCurrentFailure.message || manualImportReport.message }</p>
+                        </div>
+                        <div v-if="manualImportCurrentFailure.content" class="manual-import-report__excerpt">
+                            <h4>标记内的需求内容</h4>
+                            <el-input type="textarea" :rows="6" readonly resize="none"
+                                aria-label="未导入的需求内容" :model-value="manualImportCurrentFailure.content"></el-input>
+                        </div>
+                        <div v-if="manualImportCurrentFailure.candidates?.length" class="manual-import-report__candidates">
+                            <h4>原文候选位置</h4>
+                            <p>请补充上下文以唯一定位。</p>
+                            <ul><li v-for="(candidate, index) in manualImportCurrentFailure.candidates" :key="index">
+                                ${ candidate.filename }：字符 ${ candidate.start }–${ candidate.end }
+                            </li></ul>
+                        </div>
+                        <p v-if="manualImportCurrentFailure.unreadable_documents?.length" class="manual-import-report__unreadable">
+                            未能读取的需求文件：${ manualImportCurrentFailure.unreadable_documents.join('、') }
+                        </p>
+                    </div>
+                    <p v-else class="manual-import-report__notice">${ manualImportReport.message }</p>
+                </el-tab-pane>
+            </el-tabs>
             <template #footer>
                 <div class="manual-import-report__footer">
-                    <el-pagination v-if="manualImportReport.failures.length" v-model:current-page="manualImportFailurePage"
+                    <el-pagination v-if="manualImportActiveTab === 'success' && manualImportReport.details.length"
+                        v-model:current-page="manualImportDetailPage" :page-size="1" :pager-count="5"
+                        :total="manualImportReport.details.length" layout="prev, pager, next" small></el-pagination>
+                    <el-pagination v-else-if="manualImportActiveTab === 'failure' && manualImportReport.failures.length"
+                        v-model:current-page="manualImportFailurePage"
                         :page-size="1" :pager-count="5" :total="manualImportReport.failures.length"
                         layout="prev, pager, next" small></el-pagination>
                     <span v-else></span>
-                    <el-button type="primary" @click="manualImportReportVisible = false">我已了解，关闭</el-button>
+                    <div class="manual-import-report__footer-actions">
+                        <el-button :disabled="manualImportConfirmLoading" @click="manualImportReportVisible = false">取消导入</el-button>
+                        <el-button v-if="manualImportReport.details.length" type="primary"
+                            :loading="manualImportConfirmLoading" @click="confirmManualAlignmentImport">
+                            确认导入 ${ manualImportReport.details.length } 条
+                        </el-button>
+                    </div>
                 </div>
             </template>
         </el-dialog>
@@ -2496,7 +2584,7 @@
                     <div class="manual-align-workbench">
                         <div class="manual-align-operation-panel" v-if="!codeSelectionHideOpPanel">
                             <el-tabs v-model="manualActionTab" class="manual-align-operation-tabs">
-                                <el-tab-pane v-if="hasExistingManualAlignments" label="添加到已有对齐关系" name="existing"></el-tab-pane>
+                                <el-tab-pane label="添加到已有对齐关系" name="existing"></el-tab-pane>
                                 <el-tab-pane label="新建对齐关系" name="createAlignment"></el-tab-pane>
                                 <el-tab-pane label="新建代码块" name="createBlock"></el-tab-pane>
                             </el-tabs>
@@ -2513,6 +2601,10 @@
                                             :placeholder="existingAlignTab === 'code2req' ? '请选择代码→需求对齐关系' : '请选择需求→代码对齐关系'"
                                             class="manual-align-select"
                                             filterable
+                                            remote
+                                            :remote-method="searchManualAlignmentOptions"
+                                            :loading="manualAlignmentOptionLoading"
+                                            @visible-change="handleManualAlignmentSelectVisible"
                                             clearable
                                             fit-input-width="false"
                                         >
@@ -2522,42 +2614,18 @@
                                                 :label="alignment.name"
                                                 :value="alignment.id"
                                             >
-                                                <el-popover
-                                                    placement="right-start"
-                                                    trigger="hover"
-                                                    popper-class="alignment-option-preview-popper"
-                                                    :width="460"
-                                                    :show-after="220"
-                                                    :hide-after="0"
-                                                >
-                                                    <template #reference>
-                                                        <div class="alignment-option-row">
-                                                            <span class="alignment-option-row__name">${ alignment.name }</span>
-                                                            <span class="alignment-option-row__meta">${ getAlignmentDocPreviewCount(alignment) } 段需求</span>
-                                                        </div>
-                                                    </template>
-                                                    <div class="alignment-option-preview-card">
-                                                        <div class="alignment-option-preview-card__header">
-                                                            <div class="alignment-option-preview-card__title">${ alignment.name }</div>
-                                                            <div class="alignment-option-preview-card__meta">${ alignment.align_type === 'code2req' ? '代码→需求' : '需求→代码' }</div>
-                                                        </div>
-                                                        <div v-if="getAlignmentDocPreviewRanges(alignment).length" class="alignment-option-preview-card__body">
-                                                            <div
-                                                                v-for="range in getAlignmentDocPreviewRanges(alignment)"
-                                                                :key="`${range.documentId || range.filename}-${range.start}-${range.end}`"
-                                                                class="alignment-option-preview-range"
-                                                            >
-                                                                <div class="alignment-option-preview-range__meta">
-                                                                    ${ range.filename || range.documentId || '需求文档' } · ${ range.start }-${ range.end }
-                                                                </div>
-                                                                <div class="doc-content-rendered alignment-option-preview-doc" v-html="renderMarkdownWithLatex(range.content)"></div>
-                                                            </div>
-                                                        </div>
-                                                        <div v-else class="alignment-option-preview-empty">该对齐关系暂无需求内容</div>
-                                                    </div>
-                                                </el-popover>
+                                                <div class="alignment-option-row">
+                                                    <span class="alignment-option-row__name">${ alignment.name }</span>
+                                                    <span class="alignment-option-row__meta">${ alignment.id }</span>
+                                                </div>
                                             </el-option>
                                         </el-select>
+                                        <div style="display:flex;align-items:center;gap:8px;font-size:12px;color:#909399;">
+                                            <span>已加载 ${ currentExistingAlignments.length } / ${ manualAlignmentOptionTotal }</span>
+                                            <el-button v-if="manualAlignmentHasMore" link type="primary"
+                                                       :loading="manualAlignmentOptionLoading"
+                                                       @click="loadMoreManualAlignmentOptions">加载下一批</el-button>
+                                        </div>
                                     </div>
                                     <el-button type="primary" @click="submitManualAction" :disabled="!selectedExistingAlignmentId">添加</el-button>
                                 </template>

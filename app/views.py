@@ -357,7 +357,8 @@ def _match_related_items_to_code_blocks(related_items, all_code_blocks):
     return _dedupe_code_blocks(matched)
 
 
-def _expand_code_blocks_with_call_graph_for_alignment(project_path, project_id, seed_blocks, max_depth):
+def _expand_code_blocks_with_call_graph_for_alignment(
+        project_path, project_id, seed_blocks, max_depth, direction='both'):
     if not project_path or not seed_blocks:
         return []
 
@@ -386,7 +387,7 @@ def _expand_code_blocks_with_call_graph_for_alignment(project_path, project_id, 
                 project_path,
                 function_id,
                 max_depth=max_depth,
-                direction="both",
+                direction=direction,
             )
             for code_range in graph.get('code_ranges') or []:
                 code_file = code_range.get('filename') or code_range.get('file') or code_range.get('documentId') or file_name
@@ -436,13 +437,16 @@ def _code_blocks_to_code_ranges(project_path, blocks):
             continue
         seen.add(key)
         code_ranges.append({
+            'id': block.get('id'),
             'filename': file_name,
+            'file': file_name,
             'start': char_start,
             'end': char_end,
             'content': '\n'.join(line.rstrip('\n\r') for line in lines[safe_start - 1:safe_end]),
             'documentId': file_name,
             'startLine': safe_start,
             'endLine': safe_end,
+            'range': [safe_start, safe_end],
             'name': block.get('name') or '',
             'type': block.get('type') or '',
         })
@@ -3464,6 +3468,12 @@ def import_manual_alignments():
     project_path = (request.form.get('projectPath') or '').strip()
     project_id = request.form.get('project_id')
     parse_doc_method = (request.form.get('parseDocMethod') or 'default').strip()
+    expand_call_graph_value = request.form.get('expand_call_graph', request.form.get('expandCallGraph'))
+    expand_call_graph = str(expand_call_graph_value or '').strip().lower() in ('1', 'true', 'yes', 'on')
+    call_graph_depth_value = request.form.get('call_graph_depth', request.form.get('callGraphDepth'))
+    call_graph_depth = max(1, min(_safe_int(call_graph_depth_value, 1), 5))
+    preview_only_value = request.form.get('preview_only', request.form.get('previewOnly'))
+    preview_only = str(preview_only_value or '').strip().lower() in ('1', 'true', 'yes', 'on')
     uploaded_file = request.files.get('file')
     if not project_path or not os.path.isdir(project_path):
         return jsonify({'status': 'error', 'message': '项目路径无效'}), 400
@@ -3482,6 +3492,8 @@ def import_manual_alignments():
         'parsed_alignments': 0, 'generated_alignments': 0, 'failed_alignments': 0,
         'matched_requirement_blocks': 0, 'created_requirement_blocks': 0,
         'matched_code_functions': 0, 'unmatched_code_functions': [],
+        'expanded_code_blocks': 0,
+        'expand_call_graph': expand_call_graph, 'call_graph_depth': call_graph_depth,
         'replaced_alignments': 0, 'replaced_alignment_ids': [], 'deleted_issues': 0,
     }
 
@@ -3498,9 +3510,14 @@ def import_manual_alignments():
         failures.sort(key=lambda item: item.get('index') or 0)
         summary['failed_alignments'] = len(failures)
         summary['unmatched_code_functions'] = list(dict.fromkeys(summary['unmatched_code_functions']))
+        message = (
+            f"已解析 {summary['generated_alignments']} 条待确认导入关系，未解析 {len(failures)} 条"
+            if preview_only else
+            f"已导入 {summary['generated_alignments']} 条，未导入 {len(failures)} 条"
+        )
         return jsonify({
             'status': 'success', 'partial_success': bool(failures),
-            'message': f"已导入 {summary['generated_alignments']} 条，未导入 {len(failures)} 条",
+            'message': message,
             'summary': summary, 'details': details, 'failures': failures,
         }), 200
 
@@ -3567,6 +3584,13 @@ def import_manual_alignments():
                      '未找到入口函数：' + '、'.join(unmatched) if unmatched else '没有可识别的入口函数',
                      unmatched_functions=unmatched)
                 continue
+            entry_keys = {_code_block_key(block) for block in selected}
+            expanded_count = 0
+            if expand_call_graph and not preview_only:
+                expanded = _expand_code_blocks_with_call_graph_for_alignment(
+                    project_path, resolved_project_id, selected, call_graph_depth, direction='forward')
+                selected = _dedupe_code_blocks([*selected, *expanded])
+                expanded_count = sum(1 for block in selected if _code_block_key(block) not in entry_keys)
             stage = 'code_source'
             code_ranges = []
             for block in selected:
@@ -3582,11 +3606,41 @@ def import_manual_alignments():
                 if not (1 <= code_range['startLine'] <= code_range['endLine'] <= len(source.splitlines())):
                     raise ValueError(f'代码范围已失效：{filename} 第 {code_range["startLine"]}–{code_range["endLine"]} 行，请重新分解代码')
                 code_ranges.append(code_range)
-            ready.append((record, function_matches, code_ranges))
+            ready.append((record, function_matches, code_ranges, expanded_count))
         except Exception as exc:
             logger.warning('手动导入第 %s 条在 %s 阶段失败: %s', record['index'], stage, exc)
             fail(record, stage, 'processing_error', str(exc))
     if not ready:
+        return result()
+
+    if preview_only:
+        for record, function_matches, code_ranges, _ in ready:
+            seed = f"{resolved_project_id}:{record['filename']}:{record['start']}:{record['end']}:{','.join(record['function_names'])}"
+            alignment_id = 'manual_upload_' + uuid.uuid5(uuid.NAMESPACE_URL, seed).hex[:24]
+            details.append({
+                'index': record['index'],
+                'alignment_id': alignment_id,
+                'title': record['title'],
+                'source_filename': record['filename'],
+                'matched_functions': function_matches,
+                'entry_code_block_ids': list(dict.fromkeys(function_matches.values())),
+                'code_block_count': len(code_ranges),
+                'expanded_code_blocks': 0,
+                'call_graph_depth': call_graph_depth,
+                'expand_call_graph': False,
+                'pending_import': True,
+                'staged_requirement': {
+                    'filename': record['filename'],
+                    'start': record['start'],
+                    'end': record['end'],
+                    'content': record['content'],
+                    'title': record['title'],
+                    'function_names': record['function_names'],
+                },
+            })
+        summary['generated_alignments'] = len(details)
+        summary['matched_code_functions'] = sum(len(item.get('matched_functions') or {}) for item in details)
+        summary['preview_only'] = True
         return result()
 
     db = None
@@ -3600,7 +3654,7 @@ def import_manual_alignments():
         cursor.execute('SELECT id, docRanges FROM alignments WHERE project_id=%s FOR UPDATE', (resolved_project_id,))
         existing_alignments = cursor.fetchall()
         seen_ids = set()
-        for record, function_matches, code_ranges in ready:
+        for record, function_matches, code_ranges, expanded_count in ready:
             savepoint = 'manual_import_item'
             cursor.execute(f'SAVEPOINT {savepoint}')
             try:
@@ -3651,12 +3705,17 @@ def import_manual_alignments():
             summary['generated_alignments'] += 1
             summary['matched_requirement_blocks' if reused else 'created_requirement_blocks'] += 1
             summary['matched_code_functions'] += len(function_matches)
+            summary['expanded_code_blocks'] += expanded_count
             summary['replaced_alignments'] += len(conflicts)
             summary['replaced_alignment_ids'].extend(conflicts)
             summary['deleted_issues'] += deleted_issues
             details.append({'index': record['index'], 'alignment_id': alignment_id, 'title': record['title'],
                             'requirement_block_id': block_id, 'source_filename': record['filename'],
-                            'matched_functions': function_matches, 'code_block_count': len(code_ranges)})
+                            'matched_functions': function_matches, 'code_block_count': len(code_ranges),
+                            'entry_code_block_ids': list(dict.fromkeys(function_matches.values())),
+                            'expanded_code_blocks': expanded_count,
+                            'call_graph_depth': call_graph_depth,
+                            'expand_call_graph': expand_call_graph})
         db.commit()
         return result()
     except Exception as exc:
@@ -3671,7 +3730,303 @@ def import_manual_alignments():
                         'failures': failures + [{'index': record['index'], 'title': record['title'],
                         'content': record['content'], 'requested_functions': record['function_names'],
                         'stage': 'database', 'reason': 'transaction_failed',
-                        'message': '数据库事务失败，本次写入已回滚'} for record, _, _ in ready]}), 500
+                        'message': '数据库事务失败，本次写入已回滚'} for record, _, _, _ in ready]}), 500
+
+
+@bp.route('/api/manual-alignments/confirm-import', methods=['POST'])
+@login_required
+def confirm_manual_alignment_import():
+    """Commit the successfully parsed upload entries after the user chooses graph settings."""
+    data = request.get_json(silent=True) or {}
+    project_path = (data.get('projectPath') or '').strip()
+    project_id = data.get('project_id')
+    expand_call_graph = bool(data.get('expand_call_graph'))
+    call_graph_depth = max(1, min(_safe_int(data.get('call_graph_depth'), 1), 5))
+    items = data.get('items') or []
+    if not project_path or not os.path.isdir(project_path):
+        return jsonify({'status': 'error', 'message': '项目路径无效'}), 400
+    resolved_project_id = resolve_project_id(project_path, project_id)
+    if not resolved_project_id:
+        return jsonify({'status': 'error', 'message': '找不到对应的项目'}), 404
+    if not isinstance(items, list) or not items:
+        return jsonify({'status': 'error', 'message': '没有待确认导入的成功条目'}), 400
+    if expand_call_graph:
+        try:
+            ensure_result = ensure_project_call_graph(project_path)
+            if not ensure_result.get('payload'):
+                return jsonify({
+                    'status': 'error',
+                    'message': ensure_result.get('message') or '调用图不可用，请关闭调用图后重试',
+                }), 400
+        except Exception as exc:
+            return jsonify({'status': 'error', 'message': f'调用图准备失败：{exc}'}), 500
+
+    all_code_blocks = get_code_blocks_by_project(project_path, resolved_project_id)
+    blocks_by_id = {_safe_int(block.get('id'), None): block for block in all_code_blocks}
+    ready, failures = [], []
+    for item in items:
+        staged = item.get('staged_requirement') or {}
+        entry_ids = list(dict.fromkeys(
+            value for value in (_safe_int(raw, None) for raw in (item.get('entry_code_block_ids') or []))
+            if value is not None and value > 0
+        ))
+        record = {
+            'index': item.get('index'),
+            'title': staged.get('title') or item.get('title') or '未命名需求',
+            'filename': staged.get('filename') or item.get('source_filename') or '',
+            'start': _safe_int(staged.get('start'), None),
+            'end': _safe_int(staged.get('end'), None),
+            'content': staged.get('content') or '',
+            'function_names': staged.get('function_names') or list((item.get('matched_functions') or {}).keys()),
+        }
+        entry_blocks = [blocks_by_id[entry_id] for entry_id in entry_ids if entry_id in blocks_by_id]
+        if (not record['filename'] or record['start'] is None or record['end'] is None
+                or not record['content'] or not entry_blocks or len(entry_blocks) != len(entry_ids)):
+            failures.append({
+                'index': record['index'], 'title': record['title'], 'stage': 'confirm',
+                'message': '待导入数据或入口代码块已失效，请重新上传对齐文件',
+            })
+            continue
+        try:
+            selected_blocks = list(entry_blocks)
+            entry_keys = {_code_block_key(block) for block in entry_blocks}
+            if expand_call_graph:
+                expanded = _expand_code_blocks_with_call_graph_for_alignment(
+                    project_path, resolved_project_id, entry_blocks, call_graph_depth, direction='forward')
+                selected_blocks = _dedupe_code_blocks([*entry_blocks, *expanded])
+            code_ranges = _code_blocks_to_code_ranges(project_path, selected_blocks)
+            if not code_ranges:
+                raise ValueError('未生成有效代码范围')
+            expanded_count = sum(
+                1 for block in selected_blocks if _code_block_key(block) not in entry_keys)
+            ready.append((record, entry_ids, code_ranges, expanded_count, item.get('alignment_id')))
+        except Exception as exc:
+            failures.append({
+                'index': record['index'], 'title': record['title'], 'stage': 'call_graph',
+                'message': str(exc),
+            })
+
+    if not ready:
+        return jsonify({'status': 'error', 'message': '没有可保存的成功条目', 'failures': failures}), 400
+
+    summary = {
+        'generated_alignments': 0, 'failed_alignments': len(failures),
+        'expanded_code_blocks': 0, 'expand_call_graph': expand_call_graph,
+        'call_graph_depth': call_graph_depth, 'replaced_alignments': 0,
+        'replaced_alignment_ids': [], 'deleted_issues': 0,
+    }
+    saved_details = []
+    db = get_db()
+    cursor = db.cursor()
+    try:
+        cursor.execute(
+            'SELECT id, filename, start, end, content FROM doc_blocks WHERE project_id=%s FOR UPDATE',
+            (resolved_project_id,),
+        )
+        existing_blocks = cursor.fetchall()
+        next_doc_id = max((_safe_int(row.get('id')) for row in existing_blocks), default=0) + 1
+        block_ids = {(row['filename'], row['start'], row['end'], row['content']): row['id'] for row in existing_blocks}
+        cursor.execute('SELECT id, docRanges FROM alignments WHERE project_id=%s FOR UPDATE', (resolved_project_id,))
+        existing_alignments = cursor.fetchall()
+
+        for record, entry_ids, code_ranges, expanded_count, proposed_id in ready:
+            savepoint = 'manual_confirm_item'
+            cursor.execute(f'SAVEPOINT {savepoint}')
+            try:
+                block_key = (record['filename'], record['start'], record['end'], record['content'])
+                reused = block_key in block_ids
+                block_id = block_ids[block_key] if reused else next_doc_id
+                marked_doc = dict(
+                    record, id=block_id, name=record['title'][:255],
+                    type=normalize_doc_block_type('', record['content']))
+                doc_ranges = [as_doc_range(marked_doc)]
+                seed = f"{resolved_project_id}:{record['filename']}:{record['start']}:{record['end']}:{','.join(record['function_names'])}"
+                alignment_id = proposed_id or ('manual_upload_' + uuid.uuid5(uuid.NAMESPACE_URL, seed).hex[:24])
+                conflicts = set(find_conflicting_alignment_ids(existing_alignments, doc_ranges, [alignment_id]))
+                if any(row.get('id') == alignment_id for row in existing_alignments):
+                    conflicts.add(alignment_id)
+                conflicts = sorted(conflicts)
+                deleted_issues = 0
+                for offset in range(0, len(conflicts), 500):
+                    batch = conflicts[offset:offset + 500]
+                    placeholders = ','.join(['%s'] * len(batch))
+                    params = (resolved_project_id, *batch)
+                    cursor.execute(f'DELETE FROM issues WHERE project_id=%s AND alignmentId IN ({placeholders})', params)
+                    deleted_issues += cursor.rowcount
+                    cursor.execute(f'DELETE FROM alignments WHERE project_id=%s AND id IN ({placeholders})', params)
+                if not reused:
+                    cursor.execute(
+                        'INSERT INTO doc_blocks(project_id,id,name,filename,type,content,start,end,createdAt,updatedAt) '
+                        'VALUES (%s,%s,%s,%s,%s,%s,%s,%s,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)',
+                        (resolved_project_id, block_id, marked_doc['name'], record['filename'], marked_doc['type'],
+                         record['content'], record['start'], record['end']))
+                cursor.execute(
+                    'INSERT INTO alignments(id,user_id,project_id,name,isReviewed,reviewThoughts,docRanges,codeRanges,GenReq,GenMermaid,'
+                    'createdAt,updatedAt,is_code_review,is_alignment,align_type) '
+                    'VALUES (%s,%s,%s,%s,0,%s,%s,%s,%s,%s,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,0,1,%s)',
+                    (alignment_id, current_user.user_id, resolved_project_id, record['title'], '',
+                     pyjson.dumps(doc_ranges, ensure_ascii=False), pyjson.dumps(code_ranges, ensure_ascii=False), '', '', 'req2code'))
+                cursor.execute(f'RELEASE SAVEPOINT {savepoint}')
+            except Exception as exc:
+                cursor.execute(f'ROLLBACK TO SAVEPOINT {savepoint}')
+                cursor.execute(f'RELEASE SAVEPOINT {savepoint}')
+                failures.append({
+                    'index': record['index'], 'title': record['title'], 'stage': 'database',
+                    'message': str(exc),
+                })
+                continue
+
+            if not reused:
+                block_ids[block_key] = block_id
+                next_doc_id += 1
+            existing_alignments = [row for row in existing_alignments if row.get('id') not in conflicts]
+            existing_alignments.append({'id': alignment_id, 'docRanges': pyjson.dumps(doc_ranges, ensure_ascii=False)})
+            summary['generated_alignments'] += 1
+            summary['expanded_code_blocks'] += expanded_count
+            summary['replaced_alignments'] += len(conflicts)
+            summary['replaced_alignment_ids'].extend(conflicts)
+            summary['deleted_issues'] += deleted_issues
+            saved_details.append({
+                'index': record['index'], 'title': record['title'], 'alignment_id': alignment_id,
+                'code_block_count': len(code_ranges), 'expanded_code_blocks': expanded_count,
+                'entry_code_block_ids': entry_ids,
+            })
+
+        summary['failed_alignments'] = len(failures)
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        logger.exception('确认导入对齐关系失败')
+        return jsonify({'status': 'error', 'message': f'确认导入失败：{exc}', 'failures': failures}), 500
+
+    return jsonify({
+        'status': 'success',
+        'partial_success': bool(failures),
+        'message': f"已确认导入 {summary['generated_alignments']} 条，失败 {len(failures)} 条",
+        'summary': summary,
+        'details': saved_details,
+        'failures': failures,
+    }), 200
+
+
+@bp.route('/api/manual-alignments/recompute-call-graph', methods=['POST'])
+@login_required
+def recompute_manual_alignment_call_graph():
+    """Rebuild one imported alignment from its original entry functions at a new depth."""
+    data = request.get_json(silent=True) or {}
+    project_path = (data.get('projectPath') or '').strip()
+    project_id = data.get('project_id')
+    alignment_id = (data.get('alignment_id') or '').strip()
+    preview_only = bool(data.get('preview_only'))
+    expand_call_graph = bool(data.get('expand_call_graph', True))
+    call_graph_depth = max(1, min(_safe_int(data.get('call_graph_depth'), 1), 5))
+    raw_entry_ids = data.get('entry_code_block_ids') or []
+    entry_ids = list(dict.fromkeys(
+        value for value in (_safe_int(item, None) for item in raw_entry_ids)
+        if value is not None and value > 0
+    ))
+
+    if not project_path or not os.path.isdir(project_path):
+        return jsonify({'status': 'error', 'message': '项目路径无效'}), 400
+    if (not alignment_id and not preview_only) or not entry_ids:
+        return jsonify({'status': 'error', 'message': '缺少当前解析结果的入口代码块'}), 400
+    resolved_project_id = resolve_project_id(project_path, project_id)
+    if not resolved_project_id:
+        return jsonify({'status': 'error', 'message': '找不到对应的项目'}), 404
+
+    db = get_db()
+    cursor = db.cursor()
+    if not preview_only:
+        cursor.execute(
+            'SELECT id FROM alignments WHERE id=%s AND project_id=%s AND align_type=%s',
+            (alignment_id, resolved_project_id, 'req2code'),
+        )
+        if not cursor.fetchone():
+            return jsonify({'status': 'error', 'message': '当前对齐关系不存在或不属于该项目'}), 404
+
+    all_blocks = get_code_blocks_by_project(project_path, resolved_project_id)
+    blocks_by_id = {_safe_int(block.get('id'), None): block for block in all_blocks}
+    entry_blocks = [blocks_by_id[item] for item in entry_ids if item in blocks_by_id]
+    if len(entry_blocks) != len(entry_ids):
+        return jsonify({'status': 'error', 'message': '部分入口代码块已不存在，请重新上传对齐文件'}), 409
+
+    selected_blocks = list(entry_blocks)
+    preview_bundle = {'previews': [], 'code_ranges': [], 'warnings': []}
+    if expand_call_graph:
+        try:
+            ensure_result = ensure_project_call_graph(project_path)
+            if not ensure_result.get('payload'):
+                return jsonify({
+                    'status': 'error',
+                    'message': ensure_result.get('message') or '调用图不可用，请先构建调用图',
+                }), 400
+            function_ids = []
+            for block in entry_blocks:
+                file_name = _code_block_file(block)
+                start_line, end_line = _code_block_range(block)
+                function_id = resolve_code_block_to_function(
+                    project_path, resolved_project_id, file_name, start_line, end_line)
+                if function_id and function_id not in function_ids:
+                    function_ids.append(function_id)
+            if not function_ids:
+                return jsonify({'status': 'error', 'message': '入口代码块未命中可查询调用图的函数'}), 400
+            preview_bundle = query_multiple_function_graphs(
+                project_path, function_ids, max_depth=call_graph_depth, direction='forward')
+            expanded_blocks = []
+            for code_range in preview_bundle.get('code_ranges') or []:
+                file_name = (code_range.get('filename') or code_range.get('file') or
+                             code_range.get('documentId') or '')
+                expanded_blocks.append({
+                    'file': file_name,
+                    'filename': file_name,
+                    'documentId': file_name,
+                    'range': [code_range.get('startLine'), code_range.get('endLine')],
+                    'startLine': code_range.get('startLine'),
+                    'endLine': code_range.get('endLine'),
+                    'name': code_range.get('name') or '',
+                    'type': code_range.get('type') or 'function',
+                    'source': 'call_graph',
+                })
+            selected_blocks = _dedupe_code_blocks([*entry_blocks, *expanded_blocks])
+        except Exception as exc:
+            logger.exception('重新计算导入结果调用图失败')
+            return jsonify({'status': 'error', 'message': f'重新计算调用图失败：{exc}'}), 500
+
+    code_ranges = _code_blocks_to_code_ranges(project_path, selected_blocks)
+    if not code_ranges:
+        return jsonify({'status': 'error', 'message': '未生成有效代码范围'}), 400
+    entry_keys = {_code_block_key(block) for block in entry_blocks}
+    expanded_count = sum(
+        1 for block in selected_blocks if _code_block_key(block) not in entry_keys)
+    if not preview_only:
+        try:
+            cursor.execute(
+                'UPDATE alignments SET codeRanges=%s, updatedAt=CURRENT_TIMESTAMP '
+                'WHERE id=%s AND project_id=%s',
+                (pyjson.dumps(code_ranges, ensure_ascii=False), alignment_id, resolved_project_id),
+            )
+            db.commit()
+        except Exception as exc:
+            db.rollback()
+            logger.exception('保存重新计算的调用图范围失败')
+            return jsonify({'status': 'error', 'message': f'保存调用图结果失败：{exc}'}), 500
+
+    return jsonify({
+        'status': 'success',
+        'message': (
+            (f'已生成当前条目的 {call_graph_depth} 层调用图预览' if preview_only
+             else f'已按 {call_graph_depth} 层调用图更新当前对齐关系')
+            if expand_call_graph else '已恢复为仅包含入口函数'
+        ),
+        'alignment_id': alignment_id,
+        'expand_call_graph': expand_call_graph,
+        'call_graph_depth': call_graph_depth,
+        'code_ranges': code_ranges,
+        'code_block_count': len(code_ranges),
+        'expanded_code_blocks': expanded_count,
+        'previews': preview_bundle.get('previews') or [],
+        'warnings': preview_bundle.get('warnings') or [],
+    }), 200
 
 
 @bp.route('/project/alignments', methods=['GET'])
@@ -3730,6 +4085,50 @@ def get_alignments():
     except Exception as e:
 
         return jsonify({"status": "error", "message": f"读取对齐数据失败: {e}"}), 500
+
+
+@bp.route('/project/alignment-options', methods=['GET'])
+@login_required
+def get_alignment_options():
+    """Return lightweight, searchable alignment choices for manual selection dialogs."""
+    project_path = (request.args.get('path') or '').strip()
+    project_id = request.args.get('project_id')
+    align_type = (request.args.get('align_type') or 'req2code').strip()
+    keyword = (request.args.get('keyword') or '').strip()
+    page = max(_safe_int(request.args.get('page'), 1), 1)
+    page_size = max(1, min(_safe_int(request.args.get('page_size'), 20), 50))
+    if align_type not in ('req2code', 'code2req'):
+        return jsonify({'status': 'error', 'message': '无效的对齐方向'}), 400
+    resolved_project_id = resolve_project_id(project_path, project_id)
+    if not resolved_project_id:
+        return jsonify({'status': 'error', 'message': '找不到对应的项目'}), 404
+
+    where = ['project_id=%s', 'COALESCE(is_code_review,0)=0', 'align_type=%s']
+    params = [resolved_project_id, align_type]
+    if keyword:
+        like = f'%{keyword}%'
+        where.append('(name LIKE %s OR id LIKE %s)')
+        params.extend([like, like])
+    where_sql = ' AND '.join(where)
+    db = get_db()
+    cursor = db.cursor()
+    cursor.execute(f'SELECT COUNT(*) AS total FROM alignments WHERE {where_sql}', tuple(params))
+    total = _safe_int((cursor.fetchone() or {}).get('total'))
+    cursor.execute(
+        f'SELECT id,name,align_type,isReviewed FROM alignments WHERE {where_sql} '
+        'ORDER BY updatedAt DESC, id ASC LIMIT %s OFFSET %s',
+        tuple([*params, page_size, (page - 1) * page_size])
+    )
+    rows = cursor.fetchall()
+    return jsonify({
+        'status': 'success',
+        'data': [{
+            'id': row.get('id'), 'name': row.get('name') or row.get('id'),
+            'align_type': row.get('align_type') or align_type,
+            'isReviewed': _safe_int(row.get('isReviewed')),
+        } for row in rows],
+        'total': total, 'page': page, 'page_size': page_size,
+    }), 200
 
 
 @bp.route('/project/alignments', methods=['POST'])

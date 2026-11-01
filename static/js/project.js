@@ -218,6 +218,8 @@ const app = createApp({
         
         const dialogParseDocMethodVisible = ref(false);
         const parseDocMethod = ref('default');
+        const manualImportExpandCallGraph = ref(false);
+        const manualImportCallGraphDepth = ref(1);
         const docFileTree = ref([]);
         const codeFileTree = ref([]);
 
@@ -234,7 +236,7 @@ const app = createApp({
         const manualAlignFromBlock = ref(false);
         const currentCodeSelectionBlock = ref(null);
         const projectCallGraphMetadata = ref({ status: 'unavailable', error_message: '', source_file_count: 0 });
-        const callGraphEnabled = ref(true);
+        const callGraphEnabled = ref(false);
         const callGraphStartMode = ref('line');
         const callGraphBidirectional = ref(false);
         const callGraphDepth = ref(3);
@@ -338,50 +340,71 @@ const app = createApp({
         const existingAlignTab = ref('req2code');
         const selectedExistingAlignmentId = ref('');
         const newBlockName = ref('');
-        const projectAlignmentPool = computed(() => {
-            const flattened = Object.values(allAlignments.value || {}).flat();
-            const uniqueAlignments = new Map();
-            flattened.forEach(item => {
-                if (item && item.id) {
-                    uniqueAlignments.set(item.id, item);
-                }
-            });
-            return Array.from(uniqueAlignments.values());
-        });
-
-        const isChinese = (str) => /^[\u4e00-\u9fa5]/.test(str);
-
-        // 手动对齐下拉框按id排序
-        const alignmentSort = (a, b) => {
-            const nameA = String(a.name);
-            const nameB = String(b.name);
-
-            const aIsZh = isChinese(nameA);
-            const bIsZh = isChinese(nameB);
-
-            // 英文在前，中文在后
-            if (aIsZh && !bIsZh) return 1;
-            if (!aIsZh && bIsZh) return -1;
-
-            return nameA.localeCompare(nameB, 'zh');
-        }
-        const existingAlignmentsReq2Code = computed(() => {
-            return projectAlignmentPool.value.filter(item =>
-                item.align_type === 'req2code' &&
-                Number(item.isCodeReview || 0) !== 1
-            ).sort(alignmentSort);
-        });
-        const existingAlignmentsCode2Req = computed(() => {
-            return projectAlignmentPool.value.filter(item =>
-                item.align_type === 'code2req' &&
-                Number(item.isCodeReview || 0) !== 1
-            ).sort(alignmentSort);
-        });
-        const currentExistingAlignments = computed(() => {
-            return existingAlignTab.value === 'code2req'
-                ? existingAlignmentsCode2Req.value
-                : existingAlignmentsReq2Code.value;
-        });
+        const manualAlignmentOptions = ref([]);
+        const manualAlignmentOptionTotal = ref(0);
+        const manualAlignmentOptionPage = ref(1);
+        const manualAlignmentOptionPageSize = 20;
+        const manualAlignmentOptionQuery = ref('');
+        const manualAlignmentOptionLoading = ref(false);
+        let manualAlignmentOptionEpoch = 0;
+        let manualAlignmentSearchTimer = null;
+        const currentExistingAlignments = computed(() => manualAlignmentOptions.value);
+        const existingAlignmentsReq2Code = computed(() =>
+            manualAlignmentOptions.value.filter(item => item.align_type === 'req2code'));
+        const existingAlignmentsCode2Req = computed(() =>
+            manualAlignmentOptions.value.filter(item => item.align_type === 'code2req'));
+        const manualAlignmentHasMore = computed(() =>
+            manualAlignmentOptions.value.length < manualAlignmentOptionTotal.value);
+        const hasExistingManualAlignments = computed(() =>
+            manualAlignmentOptionTotal.value > 0 || manualAlignmentOptions.value.length > 0);
+        const loadManualAlignmentOptions = async ({ reset = false } = {}) => {
+            if (!projectPath.value) return;
+            if (reset) {
+                manualAlignmentOptionPage.value = 1;
+                manualAlignmentOptions.value = [];
+                manualAlignmentOptionTotal.value = 0;
+            }
+            const epoch = ++manualAlignmentOptionEpoch;
+            manualAlignmentOptionLoading.value = true;
+            try {
+                const response = await axios.get('/project/alignment-options', { params: {
+                    path: projectPath.value,
+                    project_id: new URLSearchParams(window.location.search).get('project_id'),
+                    align_type: existingAlignTab.value,
+                    keyword: manualAlignmentOptionQuery.value,
+                    page: manualAlignmentOptionPage.value,
+                    page_size: manualAlignmentOptionPageSize,
+                }});
+                if (epoch !== manualAlignmentOptionEpoch) return;
+                const rows = response.data.status === 'success' ? response.data.data || [] : [];
+                manualAlignmentOptions.value = reset
+                    ? rows
+                    : [...new Map([...manualAlignmentOptions.value, ...rows].map(item => [item.id, item])).values()];
+                manualAlignmentOptionTotal.value = Number(response.data.total || 0);
+            } catch (error) {
+                if (epoch !== manualAlignmentOptionEpoch) return;
+                console.error('加载已有对齐关系选项失败:', error);
+                manualAlignmentOptions.value = [];
+                manualAlignmentOptionTotal.value = 0;
+            } finally {
+                if (epoch === manualAlignmentOptionEpoch) manualAlignmentOptionLoading.value = false;
+            }
+        };
+        const searchManualAlignmentOptions = keyword => {
+            manualAlignmentOptionQuery.value = String(keyword || '').trim();
+            clearTimeout(manualAlignmentSearchTimer);
+            manualAlignmentSearchTimer = setTimeout(() => loadManualAlignmentOptions({ reset: true }), 250);
+        };
+        const loadMoreManualAlignmentOptions = async () => {
+            if (manualAlignmentOptionLoading.value || !manualAlignmentHasMore.value) return;
+            manualAlignmentOptionPage.value += 1;
+            await loadManualAlignmentOptions();
+        };
+        const handleManualAlignmentSelectVisible = visible => {
+            if (visible && !manualAlignmentOptions.value.length && !manualAlignmentOptionLoading.value) {
+                loadManualAlignmentOptions({ reset: true });
+            }
+        };
         const getAlignmentDocPreviewRanges = (alignment) => {
             if (!alignment || !Array.isArray(alignment.docRanges)) {
                 return [];
@@ -393,16 +416,13 @@ const app = createApp({
         const getAlignmentDocPreviewCount = (alignment) => {
             return Array.isArray(alignment?.docRanges) ? alignment.docRanges.length : 0;
         };
-        const hasExistingManualAlignments = computed(() => {
-            return existingAlignmentsReq2Code.value.length > 0 || existingAlignmentsCode2Req.value.length > 0;
-        });
         watch(existingAlignTab, () => {
             selectedExistingAlignmentId.value = '';
+            manualAlignmentOptionQuery.value = '';
+            if (manualActionTab.value === 'existing') loadManualAlignmentOptions({ reset: true });
         });
-        watch(hasExistingManualAlignments, (hasAny) => {
-            if (!hasAny && manualActionTab.value === 'existing') {
-                manualActionTab.value = 'createAlignment';
-            }
+        watch(manualActionTab, tab => {
+            if (tab === 'existing') loadManualAlignmentOptions({ reset: true });
         });
         const clearCallGraphPreviewState = () => {
             callGraphLoading.value = false;
@@ -455,11 +475,6 @@ const app = createApp({
                 await refreshCallGraphPreview();
             }
         });
-        const ensureProjectAlignmentsLoaded = async () => {
-            if (projectAlignmentPool.value.length > 0) return;
-            await fetchAllAlignments();
-        };
-        
         const normalizeCallGraphMetadata = (metadata) => ({
             status: metadata?.status || 'unavailable',
             updated_at: metadata?.updated_at || null,
@@ -3053,12 +3068,12 @@ const app = createApp({
 
         const resetManualAlignFromBlock = () => {
             manualAlignFromBlock.value = false;
-            manualActionTab.value = hasExistingManualAlignments.value ? 'existing' : 'createAlignment';
+            manualActionTab.value = 'createAlignment';
             existingAlignTab.value = 'req2code';
             selectedExistingAlignmentId.value = '';
             newBlockName.value = '';
             currentCodeSelectionBlock.value = null;
-            callGraphEnabled.value = true;
+            callGraphEnabled.value = false;
             callGraphStartMode.value = 'line';
             callGraphBidirectional.value = false;
             callGraphDepth.value = 3;
@@ -3405,7 +3420,7 @@ const app = createApp({
             if (defaultTab) {
                 manualActionTab.value = defaultTab;
             } else {
-                manualActionTab.value = hasExistingManualAlignments.value ? 'existing' : 'createAlignment';
+                manualActionTab.value = 'createAlignment';
             }
             selectedExistingAlignmentId.value = '';
             newAlignmentName.value = '';
@@ -3595,7 +3610,10 @@ const app = createApp({
 
         const handleConfirmParseDocMethod = () => {
           if (selectionModeTmp.value === 'manual-alignment') {
-              chooseManualAlignmentFile(parseDocMethod.value);
+              chooseManualAlignmentFile(parseDocMethod.value, {
+                expandCallGraph: manualImportExpandCallGraph.value,
+                callGraphDepth: manualImportCallGraphDepth.value
+              });
           } else if (selectionModeTmp.value === 'folder') {
               startUpload('doc', 'folder', parseDocMethod.value);
           } else {
@@ -3605,31 +3623,266 @@ const app = createApp({
         };
         
         const manualImportReportVisible = ref(false);
-        const manualImportReport = ref({ summary: {}, failures: [], message: '' });
+        const manualImportReport = ref({ summary: {}, details: [], failures: [], message: '' });
+        const manualImportActiveTab = ref('success');
+        const manualImportDetailPage = ref(1);
         const manualImportFailurePage = ref(1);
+        const manualImportCurrentDetail = computed(() =>
+            manualImportReport.value.details[manualImportDetailPage.value - 1] || null);
         const manualImportCurrentFailure = computed(() =>
             manualImportReport.value.failures[manualImportFailurePage.value - 1] || null);
+        const manualImportRecomputeLoading = ref(false);
+        const manualImportConfirmLoading = ref(false);
+        const manualImportResultExpandCallGraph = ref(true);
+        const manualImportResultCallGraphDepth = ref(1);
+        const manualImportGraphPreviews = ref([]);
+        const manualImportGraphWarnings = ref([]);
+        const manualImportGraphError = ref('');
+        const manualImportGraphNeedsRefresh = computed(() => {
+            const detail = manualImportCurrentDetail.value;
+            if (!detail || !manualImportResultExpandCallGraph.value) return false;
+            return detail.preview_expand_call_graph !== true
+                || Number(detail.preview_call_graph_depth || 0) !== Number(manualImportResultCallGraphDepth.value || 1);
+        });
         const manualImportStageLabels = {
             parse: '标记解析', locate: '需求原文定位', code_match: '入口函数匹配',
             code_source: '代码文件读取', database: '数据库保存', upload: '文件上传或转换'
         };
+        const resetManualImportDetailControls = (detail = manualImportCurrentDetail.value) => {
+            manualImportGraphPreviews.value = Array.isArray(detail?.call_graph_previews)
+                ? detail.call_graph_previews : [];
+            manualImportGraphWarnings.value = Array.isArray(detail?.call_graph_warnings)
+                ? detail.call_graph_warnings : [];
+            manualImportGraphError.value = detail?.call_graph_error || '';
+            if (manualImportGraphPreviews.value.length) {
+                nextTick(() => renderManualImportCallGraphs().catch(error => {
+                    console.warn('恢复导入结果调用图预览失败:', error);
+                }));
+            }
+        };
+        watch(manualImportCurrentDetail, detail => resetManualImportDetailControls(detail));
+        const manualImportGraphTransforms = new Map();
+        const applyManualImportGraphTransform = (index) => {
+            const wrapper = document.getElementById(`manual-import-call-graph-${index}`);
+            const transform = manualImportGraphTransforms.get(index);
+            if (!wrapper || !transform) return;
+            wrapper.style.transform = `translate(${transform.x}px, ${transform.y}px) scale(${transform.zoom})`;
+        };
+        const fitManualImportGraph = (index) => {
+            const viewport = document.getElementById(`manual-import-call-graph-viewport-${index}`);
+            const wrapper = document.getElementById(`manual-import-call-graph-${index}`);
+            const svg = wrapper?.querySelector('svg');
+            if (!viewport || !wrapper || !svg) return;
+            wrapper.style.transform = 'translate(0px, 0px) scale(1)';
+            const svgRect = svg.getBoundingClientRect();
+            const availableWidth = Math.max(viewport.clientWidth - 32, 160);
+            const availableHeight = Math.max(viewport.clientHeight - 32, 160);
+            const zoom = Math.max(0.08, Math.min(1, availableWidth / Math.max(svgRect.width, 1),
+                availableHeight / Math.max(svgRect.height, 1)));
+            manualImportGraphTransforms.set(index, {
+                zoom,
+                x: (viewport.clientWidth - svgRect.width * zoom) / 2,
+                y: (viewport.clientHeight - svgRect.height * zoom) / 2,
+            });
+            applyManualImportGraphTransform(index);
+        };
+        const initializeManualImportGraphViewport = (index) => {
+            const viewport = document.getElementById(`manual-import-call-graph-viewport-${index}`);
+            const wrapper = document.getElementById(`manual-import-call-graph-${index}`);
+            const svg = wrapper?.querySelector('svg');
+            if (!viewport || !wrapper || !svg) return;
+            svg.removeAttribute('width');
+            svg.style.width = 'auto';
+            svg.style.height = 'auto';
+            svg.style.maxWidth = 'none';
+            wrapper.style.transformOrigin = '0 0';
+            if (!viewport.dataset.manualGraphBound) {
+                let dragging = false;
+                let startX = 0;
+                let startY = 0;
+                let originX = 0;
+                let originY = 0;
+                viewport.addEventListener('wheel', event => {
+                    event.preventDefault();
+                    const current = manualImportGraphTransforms.get(index) || { zoom: 1, x: 0, y: 0 };
+                    const rect = viewport.getBoundingClientRect();
+                    const mouseX = event.clientX - rect.left;
+                    const mouseY = event.clientY - rect.top;
+                    const nextZoom = Math.max(0.08, Math.min(6, current.zoom * (event.deltaY > 0 ? 0.9 : 1.1)));
+                    const ratio = nextZoom / current.zoom;
+                    manualImportGraphTransforms.set(index, {
+                        zoom: nextZoom,
+                        x: mouseX - (mouseX - current.x) * ratio,
+                        y: mouseY - (mouseY - current.y) * ratio,
+                    });
+                    applyManualImportGraphTransform(index);
+                }, { passive: false });
+                viewport.addEventListener('mousedown', event => {
+                    if (event.button !== 0) return;
+                    const current = manualImportGraphTransforms.get(index) || { zoom: 1, x: 0, y: 0 };
+                    dragging = true;
+                    startX = event.clientX;
+                    startY = event.clientY;
+                    originX = current.x;
+                    originY = current.y;
+                    viewport.classList.add('is-dragging');
+                });
+                window.addEventListener('mousemove', event => {
+                    if (!dragging) return;
+                    const current = manualImportGraphTransforms.get(index) || { zoom: 1, x: 0, y: 0 };
+                    manualImportGraphTransforms.set(index, {
+                        zoom: current.zoom,
+                        x: originX + event.clientX - startX,
+                        y: originY + event.clientY - startY,
+                    });
+                    applyManualImportGraphTransform(index);
+                });
+                window.addEventListener('mouseup', () => {
+                    dragging = false;
+                    viewport.classList.remove('is-dragging');
+                });
+                viewport.addEventListener('dblclick', () => fitManualImportGraph(index));
+                viewport.dataset.manualGraphBound = 'true';
+            }
+            requestAnimationFrame(() => fitManualImportGraph(index));
+        };
+        const renderManualImportCallGraphs = async () => {
+            await nextTick();
+            for (let index = 0; index < manualImportGraphPreviews.value.length; index += 1) {
+                const preview = manualImportGraphPreviews.value[index];
+                const element = document.getElementById(`manual-import-call-graph-${index}`);
+                if (!element || !preview?.mermaid_code) continue;
+                await renderMermaidIntoElement(element, preview.mermaid_code, `manual-import-call-graph-${index}`);
+                initializeManualImportGraphViewport(index);
+            }
+        };
+        const recomputeManualImportCallGraph = async () => {
+            const detail = manualImportCurrentDetail.value;
+            if (!detail || !Array.isArray(detail.entry_code_block_ids) || !detail.entry_code_block_ids.length) {
+                manualImportGraphError.value = '当前导入结果缺少入口代码块，请重新上传对齐文件。';
+                return;
+            }
+            manualImportRecomputeLoading.value = true;
+            manualImportGraphError.value = '';
+            manualImportGraphWarnings.value = [];
+            manualImportGraphPreviews.value = [];
+            try {
+                const projectId = new URLSearchParams(window.location.search).get('project_id') || '';
+                const response = await axios.post('/api/manual-alignments/recompute-call-graph', {
+                    projectPath: projectPath.value,
+                    project_id: projectId,
+                    alignment_id: detail.alignment_id,
+                    entry_code_block_ids: detail.entry_code_block_ids,
+                    expand_call_graph: manualImportResultExpandCallGraph.value,
+                    call_graph_depth: manualImportResultCallGraphDepth.value,
+                    preview_only: true,
+                }, { timeout: 120000 });
+                if (response.data?.status !== 'success') {
+                    throw new Error(response.data?.message || '重新计算调用图失败');
+                }
+                const nextExpanded = Number(response.data.expanded_code_blocks || 0);
+                const detailIndex = manualImportDetailPage.value - 1;
+                manualImportReport.value.details[detailIndex] = {
+                    ...detail,
+                    code_block_count: Number(response.data.code_block_count || 0),
+                    expanded_code_blocks: nextExpanded,
+                    preview_call_graph_depth: Number(response.data.call_graph_depth || 1),
+                    preview_expand_call_graph: Boolean(response.data.expand_call_graph),
+                    call_graph_previews: Array.isArray(response.data.previews) ? response.data.previews : [],
+                    call_graph_warnings: response.data.warnings || [],
+                    call_graph_error: '',
+                };
+                manualImportGraphPreviews.value = Array.isArray(response.data.previews)
+                    ? response.data.previews : [];
+                manualImportGraphWarnings.value = response.data.warnings || [];
+                if (manualImportResultExpandCallGraph.value && !manualImportGraphPreviews.value.length) {
+                    manualImportGraphError.value = '调用范围已更新，但当前入口没有可展示的调用关系。';
+                }
+                try {
+                    await renderManualImportCallGraphs();
+                } catch (renderError) {
+                    console.warn('调用图范围已更新，但预览渲染失败:', renderError);
+                    manualImportGraphError.value = `调用范围已更新，但图形预览失败：${renderError.message || renderError}`;
+                }
+                ElMessage.success(response.data.message || '当前条目的调用图预览已生成');
+            } catch (error) {
+                console.error('重新计算导入结果调用图失败:', error);
+                manualImportGraphError.value = error.response?.data?.message || error.message || '重新计算调用图失败';
+            } finally {
+                manualImportRecomputeLoading.value = false;
+            }
+        };
         const showManualImportReport = (data, fallbackMessage = '') => {
+            const details = Array.isArray(data?.details) ? data.details.slice() : [];
             const failures = Array.isArray(data?.failures) ? data.failures.slice() : [];
             if (!failures.length && fallbackMessage) {
                 failures.push({ title: '文件未能导入', stage: 'upload', message: fallbackMessage,
                     requested_functions: [], content: '' });
             }
             manualImportReport.value = {
-                summary: data?.summary || {}, failures,
+                summary: data?.summary || {}, details, failures,
                 message: data?.message || fallbackMessage || '导入完成，请查看未导入条目。'
             };
+            manualImportActiveTab.value = details.length ? 'success' : 'failure';
+            manualImportDetailPage.value = 1;
             manualImportFailurePage.value = 1;
+            manualImportResultExpandCallGraph.value = Boolean(data?.summary?.expand_call_graph);
+            manualImportResultCallGraphDepth.value = Number(data?.summary?.call_graph_depth || 1);
+            resetManualImportDetailControls(details[0] || null);
             manualImportReportVisible.value = true;
+        };
+        const confirmManualAlignmentImport = async () => {
+            const items = manualImportReport.value.details || [];
+            if (!items.length) {
+                ElMessage.warning('没有待确认导入的成功条目');
+                return;
+            }
+            manualImportConfirmLoading.value = true;
+            try {
+                const projectId = new URLSearchParams(window.location.search).get('project_id') || '';
+                const response = await axios.post('/api/manual-alignments/confirm-import', {
+                    projectPath: projectPath.value,
+                    project_id: projectId,
+                    expand_call_graph: manualImportResultExpandCallGraph.value,
+                    call_graph_depth: manualImportResultCallGraphDepth.value,
+                    items: items.map(item => ({
+                        index: item.index,
+                        alignment_id: item.alignment_id,
+                        title: item.title,
+                        source_filename: item.source_filename,
+                        matched_functions: item.matched_functions,
+                        entry_code_block_ids: item.entry_code_block_ids,
+                        staged_requirement: item.staged_requirement,
+                    })),
+                }, { timeout: 300000 });
+                if (response.data?.status !== 'success') {
+                    throw new Error(response.data?.message || '确认导入失败');
+                }
+                alignType.value = 'req2code';
+                viewMode.value = 'all';
+                alignmentPage.value = 1;
+                await Promise.allSettled([
+                    fetchProjectMetadata(), fetchAllAlignments(), fetchAlignments(),
+                    fetchAlignmentSidebarPage(), fetchSidebarBlocksPage(true),
+                    refreshStatsData({ silent: true }),
+                ]);
+                manualImportReportVisible.value = false;
+                ElMessage.success({
+                    message: response.data.message || `已确认导入 ${items.length} 条对齐关系`,
+                    duration: 6000,
+                    showClose: true,
+                });
+            } catch (error) {
+                console.error('确认导入对齐关系失败:', error);
+                ElMessage.error(error.response?.data?.message || error.message || '确认导入失败');
+            } finally {
+                manualImportConfirmLoading.value = false;
+            }
         };
         const uploadManualAlignmentFile = async () => {
           try {
             await ElMessageBox.confirm(
-              '上传文件仅用于提取对齐关系，不会加入项目文件列表。标记内容将定位到已上传的需求原文；无需提前进行需求分解。可识别的关系将正常导入；失败条目会列入结果弹框。仅替换成功条目对应的重叠关系并清理其问题单，其他数据保留。是否继续？',
+              '上传文件仅用于解析待导入的对齐关系，不会加入项目文件列表，也不会立即写入数据库。解析完成后可统一设置调用图，并在结果弹窗中点击“确认导入”；届时仅替换成功条目对应的重叠关系并清理其问题单。是否继续？',
               '增量导入对齐关系',
               {
                 confirmButtonText: '继续上传',
@@ -3643,10 +3896,12 @@ const app = createApp({
             return;
           }
           selectionModeTmp.value = 'manual-alignment';
+          manualImportExpandCallGraph.value = false;
+          manualImportCallGraphDepth.value = 1;
           dialogParseDocMethodVisible.value = true;
         };
-        
-        const chooseManualAlignmentFile = (manualParseDocMethod = 'default') => {
+
+        const chooseManualAlignmentFile = (manualParseDocMethod = 'default', options = {}) => {
           const input = document.createElement('input');
           input.type = 'file';
           input.accept = '.docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document';
@@ -3668,6 +3923,9 @@ const app = createApp({
               formData.append('projectPath', projectPath.value);
               formData.append('project_id', new URLSearchParams(window.location.search).get('project_id') || '');
               formData.append('parseDocMethod', manualParseDocMethod);
+              formData.append('expand_call_graph', options.expandCallGraph ? 'true' : 'false');
+              formData.append('call_graph_depth', String(options.callGraphDepth || 1));
+              formData.append('preview_only', 'true');
               //formData.append('replaceExistingAlignments', 'true');
               const response = await axios.post('/api/manual-alignments/import', formData, {
                 timeout: 120000
@@ -3677,38 +3935,14 @@ const app = createApp({
                 return;
               }
               const summary = response.data.summary || {};
-              const summaryText = [
-                `生成 ${summary.generated_alignments || 0} 条对齐关系`,
-                `替换冲突关系 ${summary.replaced_alignments || 0} 条`,
-                `清理冲突问题单 ${summary.deleted_issues || 0} 条`,
-                `新建需求块 ${summary.created_requirement_blocks || 0} 个`,
-                `匹配入口函数 ${summary.matched_code_functions || 0} 个`
-              ].join('；');
-              alignType.value = 'req2code';
-              viewMode.value = 'all';
-              alignmentPage.value = 1;
               const hasFailures = Array.isArray(response.data.failures) && response.data.failures.length > 0;
-              // Present a durable report even if a later list refresh fails.
-              if (hasFailures) showManualImportReport(response.data);
-              try {
-                if (Number(summary.generated_alignments || 0) > 0) {
-                  await fetchProjectMetadata();
-                  await fetchAllAlignments();
-                  await fetchAlignments();
-                  await fetchAlignmentSidebarPage();
-                  await fetchSidebarBlocksPage(true);
-                  await refreshStatsData({ silent: true });
-                }
-              } catch (refreshError) {
-                console.warn('对齐已保存，刷新列表失败：', refreshError);
-                if (!hasFailures) {
-                  showManualImportReport({ ...response.data,
-                    message: '关系已保存，但列表刷新失败。请刷新页面查看已保存结果。' });
-                }
-              }
-              if (!hasFailures && !manualImportReportVisible.value) {
-                ElMessage.success({ message: `对齐文件解析完成！${summaryText}`, duration: 6000, showClose: true });
-              }
+              // Parsing is only staged here. No alignment is written until the user confirms the result dialog.
+              showManualImportReport(response.data);
+              if (!hasFailures) ElMessage.success({
+                message: `解析完成，共 ${summary.generated_alignments || 0} 条待确认导入`,
+                duration: 5000,
+                showClose: true,
+              });
             } catch (error) {
               const data = error.response?.data;
               const message = data?.message || error.message || '未知错误';
@@ -4997,7 +5231,6 @@ const app = createApp({
                         end,
                         content: sliceFileSource(docContent, start, end, 'doc')
                     };
-                    await ensureProjectAlignmentsLoaded();
                     resetManualAlignFromBlock();
                     initializeManualActionState();
                     showAlignmentDialog.value = true;
@@ -6535,18 +6768,9 @@ const app = createApp({
                     ...resolvedRange,
                 };
             }
-            await ensureProjectAlignmentsLoaded();
-            if (!sourceBlock) {
-                await resolveCurrentCodeSelectionBlock();
-            }
             initializeManualActionState();
             showCodeSelectionDialog.value = true;
-            await nextTick();
-            if (callGraphEnabled.value && currentCodeSelectionSupportsCallGraph.value) {
-                await refreshCallGraphPreview();
-            }
-
-            callGraphEnabled.value = !isFpgaFile(getCodeSelectionFileName(selection))
+            callGraphEnabled.value = false;
         };
         
         // 处理代码选择
@@ -6744,18 +6968,9 @@ const app = createApp({
                 return;
             }
 
-            const selectedAlignment = currentExistingAlignments.value.find(
-                item => item.id === selectedExistingAlignmentId.value
-            );
-            if (!selectedAlignment) {
-                ElMessage.warning('所选对齐关系不存在，请重新选择');
-                return;
-            }
-
             const alignment = await fetchAlignmentById(selectedExistingAlignmentId.value);
             if (!alignment) {
                 selectedExistingAlignmentId.value = '';
-                await fetchAllAlignments();
                 ElMessage.warning('所选对齐关系已不存在，请重新选择');
                 return;
             }
@@ -8911,7 +9126,6 @@ const app = createApp({
                     };
                     manualAlignFromBlock.value = true;
                     //newAlignmentName.value = '';
-                    await ensureProjectAlignmentsLoaded();
                     initializeManualActionState();
                     hideContextMenu();
                     showAlignmentDialog.value = true;
@@ -11553,8 +11767,13 @@ const app = createApp({
          * 暴露到模板
          ***********************/
         return {
-            manualImportReportVisible, manualImportReport, manualImportFailurePage,
-            manualImportCurrentFailure, manualImportStageLabels,
+            manualImportReportVisible, manualImportReport, manualImportActiveTab,
+            manualImportDetailPage, manualImportFailurePage,
+            manualImportCurrentDetail, manualImportCurrentFailure, manualImportStageLabels,
+            manualImportRecomputeLoading, manualImportConfirmLoading, manualImportResultExpandCallGraph,
+            manualImportResultCallGraphDepth, manualImportGraphPreviews,
+            manualImportGraphWarnings, manualImportGraphError, manualImportGraphNeedsRefresh,
+            recomputeManualImportCallGraph, confirmManualAlignmentImport,
             callGraphWarnings, detailCallGraphWarnings,
             // 对齐块搜索
             alignmentSearchKeyword, showAlignmentSearch, toggleAlignmentSearch, showDocSearch, toggleDocSearch,
@@ -11797,6 +12016,12 @@ const app = createApp({
             currentCodeSelectionBlock,
             manualActionTab,
             currentExistingAlignments,
+            manualAlignmentOptionTotal,
+            manualAlignmentOptionLoading,
+            manualAlignmentHasMore,
+            searchManualAlignmentOptions,
+            loadMoreManualAlignmentOptions,
+            handleManualAlignmentSelectVisible,
             getAlignmentDocPreviewRanges,
             getAlignmentDocPreviewCount,
             hasExistingManualAlignments,
@@ -11826,8 +12051,11 @@ const app = createApp({
             resetManualAlignFromBlock,
             removeFile,
             
-            dialogParseDocMethodVisible, 
+            dialogParseDocMethodVisible,
             parseDocMethod,
+            selectionModeTmp,
+            manualImportExpandCallGraph,
+            manualImportCallGraphDepth,
             handleConfirmParseDocMethod,
             uploadManualAlignmentFile,
 			
