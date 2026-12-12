@@ -1,7 +1,7 @@
 import json
 import re
 import os
-from docxtpl import DocxTemplate
+from docform import DocxTemplate
 from sqlalchemy import create_engine, text
 from .db import DB_CONFIG
 
@@ -187,7 +187,7 @@ def build_tables():
     与模板中的 {% for t in tables %} / {{ t.table_title }} / t.rows 一一对应。
     （模板用的是 table_title 这个键名，不要写成 title）
     """
-    from docxtpl import DocxTemplate
+    from docform import DocxTemplate
 
     # 核心数据结构：tables 列表里有几个字典，最终就会生成几个表格
     tables = [
